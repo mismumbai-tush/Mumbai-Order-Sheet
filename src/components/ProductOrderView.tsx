@@ -12,7 +12,9 @@ import {
   Trash2,
   Edit3,
   Pin,
-  EyeOff
+  EyeOff,
+  Copy,
+  Check
 } from 'lucide-react';
 
 export type SearchBasisMode = 'customer_or_order' | 'customer' | 'order_no' | 'all';
@@ -551,6 +553,8 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
   onNavigateToAutomation,
   onHideColumn
 }) => {
+  const [copiedRemarkRowId, setCopiedRemarkRowId] = useState<string | null>(null);
+
   const visibleColumns = useMemo(
     () => productOrderColumns.filter(col => !visibleCols || visibleCols[col.colLetter] !== false),
     [visibleCols]
@@ -679,12 +683,32 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
         return <span className="font-mono text-slate-600 text-[11px] block text-center">{row.discount}%</span>;
       case 'L':
         return <span className="text-slate-700 whitespace-nowrap text-[11px]">{row.deliveryDate || '—'}</span>;
-      case 'M':
+      case 'M': {
+        const remarkText = (row.remark || '').trim();
+        if (!remarkText) {
+          return <span className="text-slate-400 text-[11px]">—</span>;
+        }
         return (
-          <span className="max-w-[110px] truncate px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200 block text-[10px]" title={row.remark}>
-            {row.remark || '—'}
-          </span>
+          <div className="flex items-start justify-between gap-1.5 min-w-[180px] max-w-[340px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 text-[11px] leading-snug whitespace-normal break-words select-text">
+            <span className="select-text">{remarkText}</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigator.clipboard?.writeText(remarkText);
+                setCopiedRemarkRowId(row.orderId);
+                setTimeout(() => setCopiedRemarkRowId(prev => (prev === row.orderId ? null : prev)), 1500);
+              }}
+              className="shrink-0 p-0.5 mt-0.5 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-200 transition-colors cursor-pointer"
+              title="Copy full remark"
+            >
+              {copiedRemarkRowId === row.orderId
+                ? <Check className="w-3 h-3 text-emerald-600" />
+                : <Copy className="w-3 h-3" />}
+            </button>
+          </div>
         );
+      }
       case 'N':
         return <span className="font-mono text-slate-700 whitespace-nowrap text-[11px]">{row.customerNumber || '—'}</span>;
       case 'O':
@@ -947,7 +971,9 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
                       <td
                         key={col.id}
                         style={cProps.style}
-                        className={`px-1.5 py-0.5 border-r border-b border-slate-200 whitespace-nowrap ${
+                        className={`px-1.5 py-0.5 border-r border-b border-slate-200 ${
+                          col.colLetter === 'M' ? 'whitespace-normal align-top py-1' : 'whitespace-nowrap'
+                        } ${
                           col.colLetter === 'S' ? 'px-2 border-slate-300' : ''
                         } ${cProps.extraClass}`}
                       >
