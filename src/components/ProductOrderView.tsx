@@ -30,6 +30,9 @@ interface ProductOrderViewProps {
   visibleCols?: Record<string, boolean>;
   isFullWidth: boolean;
   onGenerateOrderNo: (orderId: string, customNo?: string) => void;
+  onAssignGroupOrderNo?: (orderId: string, customNo: string) => void;
+  sheetWriteStatusByRowId?: Record<string, 'saving' | 'saved' | 'error'>;
+  sheetWriteErrorByRowId?: Record<string, string>;
   onGenerateAllPending?: () => void;
   onDeleteRow?: (orderId: string) => void;
   onClearAllRows?: () => void;
@@ -238,6 +241,9 @@ export const ProductOrderView: React.FC<ProductOrderViewProps> = ({
   visibleCols,
   isFullWidth,
   onGenerateOrderNo,
+  onAssignGroupOrderNo,
+  sheetWriteStatusByRowId,
+  sheetWriteErrorByRowId,
   onClearAllRows,
   onNavigateToAutomation,
   onHideColumn,
@@ -383,6 +389,7 @@ export const ProductOrderView: React.FC<ProductOrderViewProps> = ({
     <div className="space-y-1.5 w-full max-w-full min-w-0">
       {/* Main Flat Table Grid (Columns A to S with Hide/Show & Overlap-Free Frozen Columns) */}
       <ProductOrderTableGrid
+        allOrders={orders}
         paginatedRows={paginatedRows}
         filteredRowsCount={filteredRows.length}
         visibleCols={visibleCols}
@@ -396,6 +403,9 @@ export const ProductOrderView: React.FC<ProductOrderViewProps> = ({
         inputOrderNos={inputOrderNos}
         setInputOrderNos={setInputOrderNos}
         onGenerateOrderNo={onGenerateOrderNo}
+        onAssignGroupOrderNo={onAssignGroupOrderNo}
+        sheetWriteStatusByRowId={sheetWriteStatusByRowId}
+        sheetWriteErrorByRowId={sheetWriteErrorByRowId}
         onNavigateToAutomation={onNavigateToAutomation}
         onHideColumn={onHideColumn}
       />
@@ -517,6 +527,7 @@ export const ProductOrderView: React.FC<ProductOrderViewProps> = ({
 };
 
 interface ProductOrderTableGridProps {
+  allOrders: ProductOrderRow[];
   paginatedRows: ProductOrderRow[];
   filteredRowsCount: number;
   visibleCols?: Record<string, boolean>;
@@ -530,6 +541,9 @@ interface ProductOrderTableGridProps {
   inputOrderNos: Record<string, string>;
   setInputOrderNos: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   onGenerateOrderNo: (orderId: string, customNo?: string) => void;
+  onAssignGroupOrderNo?: (orderId: string, customNo: string) => void;
+  sheetWriteStatusByRowId?: Record<string, 'saving' | 'saved' | 'error'>;
+  sheetWriteErrorByRowId?: Record<string, string>;
   onNavigateToAutomation: () => void;
   onHideColumn?: (colLetter: string) => void;
 }
@@ -537,6 +551,7 @@ interface ProductOrderTableGridProps {
 const FREEZE_SEQUENCE: Array<'#' | 'A' | 'B' | 'C' | 'D' | 'E'> = ['#', 'A', 'B', 'C', 'D', 'E'];
 
 const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
+  allOrders,
   paginatedRows,
   filteredRowsCount,
   visibleCols,
@@ -550,10 +565,24 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
   inputOrderNos,
   setInputOrderNos,
   onGenerateOrderNo,
+  onAssignGroupOrderNo,
+  sheetWriteStatusByRowId,
+  sheetWriteErrorByRowId,
   onNavigateToAutomation,
   onHideColumn
 }) => {
   const [copiedRemarkRowId, setCopiedRemarkRowId] = useState<string | null>(null);
+
+  const pendingSiblingCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    allOrders.forEach(r => {
+      if (!r.orderNo || r.orderNo.trim() === '') {
+        const key = `${(r.customerName || '').trim().toLowerCase()}___${(r.timestamp || r.orderDate || '').trim()}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [allOrders]);
 
   const visibleColumns = useMemo(
     () => productOrderColumns.filter(col => !visibleCols || visibleCols[col.colLetter] !== false),
@@ -727,7 +756,9 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
         return <span className="text-slate-800 font-medium whitespace-nowrap text-[11px]">{row.salesPerson || '—'}</span>;
       case 'R':
         return <span className="font-mono text-slate-700 whitespace-nowrap text-[11px]">{row.salesPersonContact || '—'}</span>;
-      case 'S':
+      case 'S': {
+        const writeStatus = sheetWriteStatusByRowId?.[row.orderId];
+        const writeError = sheetWriteErrorByRowId?.[row.orderId];
         if (hasOrderNo && editingRowId !== row.orderId) {
           return (
             <div className="flex items-center gap-1.5">
@@ -745,20 +776,43 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
               >
                 <Edit3 className="w-3 h-3" />
               </button>
-              <span
-                onClick={onNavigateToAutomation}
-                className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded px-1.5 py-0.5 cursor-pointer hover:bg-emerald-200"
-                title="Click to view in Product Automation"
-              >
-                <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                <span>Active</span>
-                <ExternalLink className="w-2.5 h-2.5 ml-0.5" />
-              </span>
+              {writeStatus === 'saving' ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 rounded px-1.5 py-0.5"
+                  title="Saving to Google Sheet Col S..."
+                >
+                  ⏳ Sheet...
+                </span>
+              ) : writeStatus === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => onGenerateOrderNo(row.orderId, row.orderNo)}
+                  className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-800 bg-rose-100 hover:bg-rose-200 border border-rose-300 rounded px-1.5 py-0.5 cursor-pointer"
+                  title={writeError ? `Sheet write failed: ${writeError}. Click to retry.` : 'Google Sheet write failed. Click to retry.'}
+                >
+                  <AlertCircle className="w-3 h-3 text-rose-600" />
+                  <span>Retry Sheet</span>
+                </button>
+              ) : (
+                <span
+                  onClick={onNavigateToAutomation}
+                  className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded px-1.5 py-0.5 cursor-pointer hover:bg-emerald-200"
+                  title="Click to view in Product Automation"
+                >
+                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                  <span>{writeStatus === 'saved' ? 'Sheet ✓' : 'Active'}</span>
+                  <ExternalLink className="w-2.5 h-2.5 ml-0.5" />
+                </span>
+              )}
             </div>
           );
         }
+        const siblingKey = `${(row.customerName || '').trim().toLowerCase()}___${(row.timestamp || row.orderDate || '').trim()}`;
+        const siblingPendingCount = pendingSiblingCounts.get(siblingKey) || 0;
+        const typedVal = (inputOrderNos[row.orderId] ?? '').trim();
+
         return (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <input
               type="text"
               placeholder="e.g. MMFSO2526-01752"
@@ -772,7 +826,7 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
                   setEditingRowId(null);
                 }
               }}
-              className="w-36 px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded font-mono font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+              className="w-32 px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded font-mono font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
             />
             <button
               type="button"
@@ -782,11 +836,24 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
                 setEditingRowId(null);
               }}
               className="px-2 py-0.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold rounded text-[10px] flex items-center gap-1 transition-colors cursor-pointer shadow-2xs"
-              title="Save Order No in App + Google Sheet & flow to Product Automation"
+              title="Save Order No for this exact row in App + Google Sheet"
             >
               <Sparkles className="w-2.5 h-2.5" />
               <span>{editingRowId === row.orderId ? 'Save' : 'Assign'}</span>
             </button>
+            {!hasOrderNo && siblingPendingCount >= 2 && typedVal !== '' && onAssignGroupOrderNo && (
+              <button
+                type="button"
+                onClick={() => {
+                  onAssignGroupOrderNo(row.orderId, typedVal);
+                  setEditingRowId(null);
+                }}
+                className="px-1.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-[10px] whitespace-nowrap transition-colors cursor-pointer shadow-2xs"
+                title={`Assign "${typedVal}" to all ${siblingPendingCount} pending rows of ${row.customerName}`}
+              >
+                All ({siblingPendingCount})
+              </button>
+            )}
             {editingRowId === row.orderId && (
               <button
                 type="button"
@@ -799,6 +866,7 @@ const ProductOrderTableGrid: React.FC<ProductOrderTableGridProps> = ({
             )}
           </div>
         );
+      }
       default:
         return null;
     }

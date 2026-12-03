@@ -715,15 +715,43 @@ export async function fetchLiveGoogleQueryData(
   };
 }
 
-export interface SheetWritePayload {
-  action: 'updateOrderNo' | 'updateDispatchQty' | 'updateStatusAM' | 'addOrderRow' | 'sendConfirmationMail' | 'createDeliveryDraft' | 'updateCustomerEmail' | 'updateTransportName';
+export interface SheetWriteBatchRow {
   sheetRowIndex?: number;
   timestamp?: string;
   orderDate?: string;
   customerName?: string;
   itemName?: string;
+  color?: string;
+  width?: string;
+  unit?: string;
   qty?: number;
+  rate?: number;
+  orderNo: string;
+  existingOrderNo?: string;
+}
+
+export interface SheetWritePayload {
+  action:
+    | 'updateOrderNo'
+    | 'updateOrderNoBatch'
+    | 'updateDispatchQty'
+    | 'updateStatusAM'
+    | 'addOrderRow'
+    | 'sendConfirmationMail'
+    | 'createDeliveryDraft'
+    | 'updateCustomerEmail'
+    | 'updateTransportName';
+  sheetRowIndex?: number;
+  timestamp?: string;
+  orderDate?: string;
+  customerName?: string;
+  itemName?: string;
+  color?: string;
+  width?: string;
+  qty?: number;
+  rate?: number;
   orderNo?: string;
+  existingOrderNo?: string;
   dispatchQty?: number;
   statusAM?: string;
   unit?: string;
@@ -735,6 +763,7 @@ export interface SheetWritePayload {
   colAA?: string;
   colAB?: string;
   colAP?: string;
+  rows?: SheetWriteBatchRow[];
   items?: Array<{
     unit?: string;
     itemName: string;
@@ -748,55 +777,110 @@ export interface SheetWritePayload {
   rowData?: Partial<ProductOrderRow>;
 }
 
-// Push write-back updates from App -> Google Sheet via Apps Script Web App
-export async function pushOrderUpdateToGoogleSheet(
+export interface SheetWriteResult {
+  ok: boolean;
+  message: string;
+  mailStatus?: string;
+  draftStatus?: string;
+  draftUrl?: string;
+  updatedRows?: Array<{ sheetRowIndex?: number; orderNo?: string; ok: boolean; message?: string }>;
+}
+
+// Module-level FIFO queue so rapid multi-row edits never collide on Apps Script LockService
+let sheetWriteQueueTail: Promise<void> = Promise.resolve();
+
+async function executeSingleSheetWrite(
+  cleanUrl: string,
+  payload: SheetWritePayload
+): Promise<SheetWriteResult> {
+  const maxAttempts = 3;
+  let lastResult: SheetWriteResult = {
+    ok: false,
+    message: 'Network/CORS error while writing to Google Sheet.'
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      // text/plain + redirect: follow handles Google Apps Script 302 redirects without CORS preflight
+      const res = await fetch(cleanUrl, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!res.ok) {
+        lastResult = { ok: false, message: `Google Apps Script returned HTTP ${res.status}` };
+        if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
+          await new Promise(r => setTimeout(r, 900 * attempt));
+          continue;
+        }
+        return lastResult;
+      }
+
+      const rawText = await res.text();
+      try {
+        const data = JSON.parse(rawText);
+        const result: SheetWriteResult = {
+          ok: data.status === 'success' || data.ok === true,
+          message: data.message || 'Saved to Google Sheet!',
+          mailStatus: data.mailStatus,
+          draftStatus: data.draftStatus,
+          draftUrl: data.draftUrl,
+          updatedRows: data.updatedRows
+        };
+        const msgLower = (result.message || '').toLowerCase();
+        if (
+          !result.ok &&
+          attempt < maxAttempts &&
+          (msgLower.includes('lock') || msgLower.includes('timeout') || msgLower.includes('service invoked too many times'))
+        ) {
+          lastResult = result;
+          await new Promise(r => setTimeout(r, 1100 * attempt));
+          continue;
+        }
+        return result;
+      } catch {
+        if (rawText.includes('ServiceLogin') || rawText.includes('<!DOCTYPE html>')) {
+          return {
+            ok: false,
+            message: 'Web App permission error: Deploy with Who has access = "Anyone".'
+          };
+        }
+        return { ok: true, message: 'Synced to Google Sheet!' };
+      }
+    } catch (err: any) {
+      lastResult = {
+        ok: false,
+        message: err?.message || 'Network/CORS error while writing to Google Sheet. Ensure Web App access is "Anyone".'
+      };
+      if (attempt < maxAttempts) {
+        await new Promise(r => setTimeout(r, 900 * attempt));
+        continue;
+      }
+    }
+  }
+
+  return lastResult;
+}
+
+// Push write-back updates from App -> Google Sheet via Apps Script Web App (serialized FIFO queue)
+export function pushOrderUpdateToGoogleSheet(
   webAppUrl: string,
   payload: SheetWritePayload
-): Promise<{ ok: boolean; message: string; mailStatus?: string; draftStatus?: string; draftUrl?: string }> {
+): Promise<SheetWriteResult> {
   const cleanUrl = (webAppUrl || '').trim();
   if (!cleanUrl.startsWith('https://script.google.com/')) {
-    return { ok: false, message: 'Apps Script Web App URL not configured.' };
+    return Promise.resolve({ ok: false, message: 'Apps Script Web App URL not configured.' });
   }
   if (cleanUrl.endsWith('/dev')) {
-    return { ok: false, message: 'Invalid URL: Use deployed "/exec" Web App URL (not "/dev" test URL).' };
+    return Promise.resolve({ ok: false, message: 'Invalid URL: Use deployed "/exec" Web App URL (not "/dev" test URL).' });
   }
 
-  try {
-    // text/plain + redirect: follow handles Google Apps Script 302 redirects without CORS preflight
-    const res = await fetch(cleanUrl, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload)
-    });
-
-    if (!res.ok) {
-      return { ok: false, message: `Google Apps Script returned HTTP ${res.status}` };
-    }
-
-    const rawText = await res.text();
-    try {
-      const data = JSON.parse(rawText);
-      return {
-        ok: data.status === 'success' || data.ok === true,
-        message: data.message || 'Saved to Google Sheet!',
-        mailStatus: data.mailStatus,
-        draftStatus: data.draftStatus,
-        draftUrl: data.draftUrl
-      };
-    } catch {
-      if (rawText.includes('ServiceLogin') || rawText.includes('<!DOCTYPE html>')) {
-        return {
-          ok: false,
-          message: 'Web App permission error: Deploy with Who has access = "Anyone".'
-        };
-      }
-      return { ok: true, message: 'Synced to Google Sheet!' };
-    }
-  } catch (err: any) {
-    return {
-      ok: false,
-      message: err?.message || 'Network/CORS error while writing to Google Sheet. Ensure Web App access is "Anyone".'
-    };
-  }
+  const task = sheetWriteQueueTail.then(() => executeSingleSheetWrite(cleanUrl, payload));
+  sheetWriteQueueTail = task.then(
+    () => undefined,
+    () => undefined
+  );
+  return task;
 }

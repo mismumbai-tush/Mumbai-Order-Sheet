@@ -318,6 +318,12 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   // Track rows promoted in the current session so they survive briefly until reflected in Google Sheet
   const recentLocalPromotedRef = useRef<Array<{ row: ProductOrderRow; promotedAt: number }>>([]);
   const liveSyncCompletedRef = useRef<boolean>(false);
+  const [sheetWriteStatusByRowId, setSheetWriteStatusByRowId] = useState<Record<string, 'saving' | 'saved' | 'error'>>({});
+  const [sheetWriteErrorByRowId, setSheetWriteErrorByRowId] = useState<Record<string, string>>({});
+  const sheetWriteStatusRef = useRef<Record<string, 'saving' | 'saved' | 'error'>>({});
+  sheetWriteStatusRef.current = sheetWriteStatusByRowId;
+  const recentLocalAssignedRef = useRef<Map<string, { orderNo: string; orderNoTimestamp?: string; assignedAt: number; confirmedInSheet: boolean }>>(new Map());
+  const postWriteResyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Hydrate operational columns (W..AN, U Dispatch) from Product Automation sheet rows
   const hydrateFromAutomationRows = (rows: ProductOrderRow[], replaceFromSheet = false) => {
@@ -418,27 +424,44 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     try {
       const res = await fetchBothLiveGoogleSheets(AUTOMATION_SPREADSHEET_ID);
 
-      // 1. Merge Product Order (preserve locally assigned Order No where sheet Col S is still blank)
+      // 1. Merge Product Order (preserve ONLY recently assigned / in-flight Order Nos so failed writes are never hidden across systems)
       if (res.productOrderRows && res.productOrderRows.length > 0) {
-        const localAssignedMap = new Map<string, { orderNo: string; orderNoTimestamp?: string }>();
+        const nowMergeMs = Date.now();
+        const buildRowFp = (r: ProductOrderRow) =>
+          `${(r.timestamp || '').trim()}___${(r.customerName || '').trim().toLowerCase()}___${(r.itemName || '').trim().toLowerCase()}___${(r.color || '').trim().toLowerCase()}___${Number(r.qty) || 0}`;
+
+        // Prune expired (>90s) local assignment holds
+        recentLocalAssignedRef.current.forEach((val, key) => {
+          if (nowMergeMs - val.assignedAt > 90000) {
+            recentLocalAssignedRef.current.delete(key);
+          }
+        });
+
+        const inFlightByFp = new Map<string, { orderNo: string; orderNoTimestamp?: string }>();
         rawResponsesRef.current.forEach(r => {
           if (r.orderNo && r.orderNo.trim() !== '') {
-            const fp = `${(r.timestamp || '').trim()}___${(r.customerName || '').trim().toLowerCase()}___${(r.itemName || '').trim().toLowerCase()}___${(r.color || '').trim().toLowerCase()}___${Number(r.qty) || 0}`;
-            localAssignedMap.set(fp, { orderNo: r.orderNo, orderNoTimestamp: r.orderNoTimestamp });
+            const fp = buildRowFp(r);
+            const rowWriteStatus = sheetWriteStatusRef.current[r.orderId];
+            const recentEntry = recentLocalAssignedRef.current.get(fp);
+            if (rowWriteStatus === 'saving' || (recentEntry && rowWriteStatus !== 'error')) {
+              inFlightByFp.set(fp, { orderNo: r.orderNo, orderNoTimestamp: r.orderNoTimestamp });
+            }
           }
         });
 
         const mergedPO = res.productOrderRows.map(remoteRow => {
-          if (!remoteRow.orderNo || remoteRow.orderNo.trim() === '') {
-            const fp = `${(remoteRow.timestamp || '').trim()}___${(remoteRow.customerName || '').trim().toLowerCase()}___${(remoteRow.itemName || '').trim().toLowerCase()}___${(remoteRow.color || '').trim().toLowerCase()}___${Number(remoteRow.qty) || 0}`;
-            const localMatch = localAssignedMap.get(fp);
-            if (localMatch) {
-              return {
-                ...remoteRow,
-                orderNo: localMatch.orderNo,
-                orderNoTimestamp: localMatch.orderNoTimestamp || remoteRow.orderNoTimestamp
-              };
-            }
+          const fp = buildRowFp(remoteRow);
+          if (remoteRow.orderNo && remoteRow.orderNo.trim() !== '') {
+            recentLocalAssignedRef.current.delete(fp);
+            return remoteRow;
+          }
+          const localMatch = inFlightByFp.get(fp) || recentLocalAssignedRef.current.get(fp);
+          if (localMatch) {
+            return {
+              ...remoteRow,
+              orderNo: localMatch.orderNo,
+              orderNoTimestamp: localMatch.orderNoTimestamp || remoteRow.orderNoTimestamp
+            };
           }
           return remoteRow;
         });
@@ -451,22 +474,14 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
       // Only keep brand-new rows promoted in the current session (<90s ago) that are not yet in the live sheet.
       if (res.automationRows && res.automationRows.length > 0) {
         const nowTs = Date.now();
-        const remoteOrderNos = new Set(
-          res.automationRows
-            .map(r => (r.orderNo || '').trim().toLowerCase())
-            .filter(Boolean)
-        );
-        const remoteFingerprints = new Set(
-          res.automationRows.map(
-            r => `${(r.timestamp || '').trim()}___${(r.customerName || '').trim().toLowerCase()}___${(r.itemName || '').replace(/^\d+\)\s*/, '').trim().toLowerCase()}`
-          )
-        );
+        const buildAutoFp = (r: ProductOrderRow) =>
+          `${(r.timestamp || '').trim()}___${(r.customerName || '').trim().toLowerCase()}___${(r.itemName || '').replace(/^\d+\)\s*/, '').trim().toLowerCase()}___${(r.color || '').trim().toLowerCase()}___${Number(r.qty) || 0}`;
+
+        const remoteFingerprints = new Set(res.automationRows.map(buildAutoFp));
 
         recentLocalPromotedRef.current = recentLocalPromotedRef.current.filter(({ row, promotedAt }) => {
           if (nowTs - promotedAt > 90000) return false;
-          const ord = (row.orderNo || '').trim().toLowerCase();
-          const fp = `${(row.timestamp || '').trim()}___${(row.customerName || '').trim().toLowerCase()}___${(row.itemName || '').replace(/^\d+\)\s*/, '').trim().toLowerCase()}`;
-          return (!ord || !remoteOrderNos.has(ord)) && !remoteFingerprints.has(fp);
+          return !remoteFingerprints.has(buildAutoFp(row));
         });
 
         const pendingRecentRows = recentLocalPromotedRef.current.map(item => item.row);
@@ -1761,33 +1776,55 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     }
   };
 
+  // Schedule a silent refresh from live Google Sheet after queued writes settle
+  const schedulePostWriteResync = () => {
+    if (postWriteResyncTimerRef.current) {
+      clearTimeout(postWriteResyncTimerRef.current);
+    }
+    postWriteResyncTimerRef.current = setTimeout(() => {
+      handleSyncBothLiveSheets(true);
+    }, 1800);
+  };
+
   // Generate or assign Order No for a row in Product Order sheet + sync to Product Automation + Google Sheet
   const handleGenerateOrderNo = async (orderId: string, customNo?: string) => {
     const generatedNo = (customNo && customNo.trim() !== '')
       ? customNo.trim()
       : `MMFSO2526-0${Math.floor(1750 + Math.random() * 50)}`;
     const nowStr = new Date().toLocaleString('en-IN');
-    const targetRow = rawResponses.find(r => r.orderId === orderId);
+    const targetRow = rawResponsesRef.current.find(r => r.orderId === orderId);
     const affectedItem = targetRow?.itemName || orderId;
+    const existingOrderNo = (targetRow?.orderNo || '').trim() || undefined;
     const newGroupKey = targetRow
       ? (targetRow.orderGroupKey || [generatedNo, targetRow.customerName, targetRow.orderDate].map(v => (v || '').trim()).join('_'))
       : orderId;
 
-    const updatedRaw = rawResponses.map(row => {
-      if (row.orderId === orderId) {
-        return {
-          ...row,
-          orderNo: generatedNo,
-          orderNoTimestamp: nowStr,
-          statusAN: row.statusAN || 'Open'
-        };
-      }
-      return row;
+    setRawResponses(prev => {
+      const next = prev.map(row => {
+        if (row.orderId === orderId) {
+          return {
+            ...row,
+            orderNo: generatedNo,
+            orderNoTimestamp: nowStr,
+            statusAN: row.statusAN || 'Open'
+          };
+        }
+        return row;
+      });
+      rawResponsesRef.current = next;
+      saveOrdersToStorage(next);
+      return next;
     });
-    setRawResponses(updatedRaw);
-    saveOrdersToStorage(updatedRaw);
 
     if (targetRow) {
+      const fp = `${(targetRow.timestamp || '').trim()}___${(targetRow.customerName || '').trim().toLowerCase()}___${(targetRow.itemName || '').trim().toLowerCase()}___${(targetRow.color || '').trim().toLowerCase()}___${Number(targetRow.qty) || 0}`;
+      recentLocalAssignedRef.current.set(fp, {
+        orderNo: generatedNo,
+        orderNoTimestamp: nowStr,
+        assignedAt: Date.now(),
+        confirmedInSheet: false
+      });
+
       const promotedRow: ProductOrderRow = {
         ...targetRow,
         orderGroupKey: newGroupKey,
@@ -1800,7 +1837,13 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
 
       recentLocalPromotedRef.current.push({ row: promotedRow, promotedAt: Date.now() });
       setAutomationRows(prev => {
-        const existsIdx = prev.findIndex(r => r.orderId === orderId || (r.orderGroupKey && r.orderGroupKey === newGroupKey));
+        const existsIdx = prev.findIndex(
+          r =>
+            r.orderId === orderId ||
+            (targetRow.sheetRowIndex !== undefined &&
+              r.sheetRowIndex === targetRow.sheetRowIndex &&
+              (r.itemName || '').trim().toLowerCase() === (targetRow.itemName || '').trim().toLowerCase())
+        );
         const nextAuto = existsIdx >= 0
           ? prev.map((r, i) => (i === existsIdx ? { ...r, orderNo: generatedNo, orderNoTimestamp: nowStr } : r))
           : [promotedRow, ...prev];
@@ -1810,8 +1853,16 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     }
 
     if (webAppUrl && targetRow) {
+      const fp = `${(targetRow.timestamp || '').trim()}___${(targetRow.customerName || '').trim().toLowerCase()}___${(targetRow.itemName || '').trim().toLowerCase()}___${(targetRow.color || '').trim().toLowerCase()}___${Number(targetRow.qty) || 0}`;
+      setSheetWriteStatusByRowId(prev => ({ ...prev, [orderId]: 'saving' }));
+      setSheetWriteErrorByRowId(prev => {
+        const next = { ...prev };
+        delete next[orderId];
+        return next;
+      });
       setSyncFeedbackTone('success');
-      setSyncFeedback(`⏳ Saving Order No "${generatedNo}" to Google Sheet Product Order Col S...`);
+      setSyncFeedback(`⏳ Saving Order No "${generatedNo}" (Row #${targetRow.sheetRowIndex || '?'} · ${affectedItem}) to Google Sheet Col S...`);
+
       const writeRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
         action: 'updateOrderNo',
         sheetRowIndex: targetRow.sheetRowIndex,
@@ -1819,16 +1870,28 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         orderDate: targetRow.orderDate,
         customerName: targetRow.customerName,
         itemName: targetRow.itemName,
+        color: targetRow.color,
+        width: targetRow.width,
+        unit: targetRow.unit,
         qty: targetRow.qty,
-        orderNo: generatedNo
+        rate: targetRow.rate,
+        orderNo: generatedNo,
+        existingOrderNo
       });
 
       if (writeRes.ok) {
+        setSheetWriteStatusByRowId(prev => ({ ...prev, [orderId]: 'saved' }));
+        const existingRec = recentLocalAssignedRef.current.get(fp);
+        if (existingRec) existingRec.confirmedInSheet = true;
         setSyncFeedbackTone('success');
         setSyncFeedback(`✓ Order No "${generatedNo}" (${affectedItem}) saved in App + Google Sheet Col S! (${writeRes.message})`);
+        schedulePostWriteResync();
       } else {
+        setSheetWriteStatusByRowId(prev => ({ ...prev, [orderId]: 'error' }));
+        setSheetWriteErrorByRowId(prev => ({ ...prev, [orderId]: writeRes.message }));
+        recentLocalAssignedRef.current.delete(fp);
         setSyncFeedbackTone('error');
-        setSyncFeedback(`⚠️ Saved in App, but Google Sheet write failed: ${writeRes.message}`);
+        setSyncFeedback(`⚠️ Google Sheet write failed for Row #${targetRow.sheetRowIndex || '?'} (${affectedItem}): ${writeRes.message}`);
       }
     } else {
       setSyncFeedbackTone('warning');
@@ -1836,6 +1899,188 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         `⚠️ Order No "${generatedNo}" saved in App only! Configure the "2-Way Sheet Write" Web App URL in Settings to save directly to Google Sheet Col S.`
       );
     }
+  };
+
+  // Assign the same Order No to all pending rows belonging to the same Customer + Timestamp/Date order
+  const handleAssignOrderNoToCustomerGroup = async (anchorOrderId: string, customNo: string) => {
+    const cleanNo = (customNo || '').trim();
+    if (!cleanNo) return;
+    const anchor = rawResponsesRef.current.find(r => r.orderId === anchorOrderId);
+    if (!anchor) return;
+
+    const normCust = (anchor.customerName || '').trim().toLowerCase();
+    const anchorTs = (anchor.timestamp || '').trim();
+    const anchorDate = (anchor.orderDate || '').trim();
+
+    const targetRows = rawResponsesRef.current.filter(r => {
+      const isPending = !r.orderNo || r.orderNo.trim() === '';
+      if (!isPending) return false;
+      if ((r.customerName || '').trim().toLowerCase() !== normCust) return false;
+      if (anchorTs) return (r.timestamp || '').trim() === anchorTs;
+      return (r.orderDate || '').trim() === anchorDate;
+    });
+
+    if (targetRows.length <= 1) {
+      await handleGenerateOrderNo(anchorOrderId, cleanNo);
+      return;
+    }
+
+    const nowStr = new Date().toLocaleString('en-IN');
+    const targetIdSet = new Set(targetRows.map(r => r.orderId));
+
+    setRawResponses(prev => {
+      const next = prev.map(row =>
+        targetIdSet.has(row.orderId)
+          ? { ...row, orderNo: cleanNo, orderNoTimestamp: nowStr, statusAN: row.statusAN || 'Open' }
+          : row
+      );
+      rawResponsesRef.current = next;
+      saveOrdersToStorage(next);
+      return next;
+    });
+
+    const newlyPromoted: ProductOrderRow[] = targetRows.map(r => {
+      const fp = `${(r.timestamp || '').trim()}___${(r.customerName || '').trim().toLowerCase()}___${(r.itemName || '').trim().toLowerCase()}___${(r.color || '').trim().toLowerCase()}___${Number(r.qty) || 0}`;
+      recentLocalAssignedRef.current.set(fp, {
+        orderNo: cleanNo,
+        orderNoTimestamp: nowStr,
+        assignedAt: Date.now(),
+        confirmedInSheet: false
+      });
+      const promoted: ProductOrderRow = {
+        ...r,
+        orderGroupKey: r.orderGroupKey || [cleanNo, r.customerName, r.orderDate].map(v => (v || '').trim()).join('_'),
+        orderNo: cleanNo,
+        orderNoTimestamp: nowStr,
+        statusAN: isItemComplete(r.statusAN) ? r.statusAN : 'Open',
+        dispatchQty: r.dispatchQty ?? 0,
+        balanceQty: r.balanceQty ?? r.qty
+      };
+      recentLocalPromotedRef.current.push({ row: promoted, promotedAt: Date.now() });
+      return promoted;
+    });
+
+    setAutomationRows(prev => {
+      const updated = [...prev];
+      newlyPromoted.forEach(pRow => {
+        const idx = updated.findIndex(
+          r =>
+            r.orderId === pRow.orderId ||
+            (pRow.sheetRowIndex !== undefined &&
+              r.sheetRowIndex === pRow.sheetRowIndex &&
+              (r.itemName || '').trim().toLowerCase() === (pRow.itemName || '').trim().toLowerCase())
+        );
+        if (idx >= 0) {
+          updated[idx] = { ...updated[idx], orderNo: cleanNo, orderNoTimestamp: nowStr };
+        } else {
+          updated.unshift(pRow);
+        }
+      });
+      saveAutomationOrdersToStorage(updated);
+      return updated;
+    });
+
+    if (!webAppUrl) {
+      setSyncFeedbackTone('warning');
+      setSyncFeedback(`⚠️ Order No "${cleanNo}" assigned to ${targetRows.length} rows in App only! Configure 2-Way Sheet Write URL in Settings.`);
+      return;
+    }
+
+    setSheetWriteStatusByRowId(prev => {
+      const next = { ...prev };
+      targetRows.forEach(r => { next[r.orderId] = 'saving'; });
+      return next;
+    });
+    setSyncFeedbackTone('success');
+    setSyncFeedback(`⏳ Saving Order No "${cleanNo}" across all ${targetRows.length} rows of ${anchor.customerName} to Google Sheet Col S...`);
+
+    const batchPayloadRows = targetRows.map(r => ({
+      sheetRowIndex: r.sheetRowIndex,
+      timestamp: r.timestamp,
+      orderDate: r.orderDate,
+      customerName: r.customerName,
+      itemName: r.itemName,
+      color: r.color,
+      width: r.width,
+      unit: r.unit,
+      qty: r.qty,
+      rate: r.rate,
+      orderNo: cleanNo
+    }));
+
+    const batchRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
+      action: 'updateOrderNoBatch',
+      rows: batchPayloadRows
+    });
+
+    const isBatchUnsupported = !batchRes.ok && (batchRes.message || '').toLowerCase().includes('unknown action');
+
+    if (batchRes.ok && !isBatchUnsupported) {
+      let okCount = 0;
+      const failMsgs: string[] = [];
+      setSheetWriteStatusByRowId(prev => {
+        const next = { ...prev };
+        targetRows.forEach((r, idx) => {
+          const rowRes = batchRes.updatedRows?.[idx];
+          const isRowOk = rowRes ? rowRes.ok : true;
+          if (isRowOk) {
+            okCount++;
+            next[r.orderId] = 'saved';
+          } else {
+            next[r.orderId] = 'error';
+            failMsgs.push(`Row #${r.sheetRowIndex}: ${rowRes?.message || 'Not matched'}`);
+          }
+        });
+        return next;
+      });
+      setSyncFeedbackTone(failMsgs.length === 0 ? 'success' : 'error');
+      setSyncFeedback(
+        failMsgs.length === 0
+          ? `✓ Order No "${cleanNo}" saved to all ${okCount} Google Sheet rows for ${anchor.customerName}!`
+          : `⚠️ Saved ${okCount}/${targetRows.length} rows in Google Sheet. Errors: ${failMsgs.join(', ')}`
+      );
+      schedulePostWriteResync();
+      return;
+    }
+
+    // Fallback for older deployed Apps Script without updateOrderNoBatch: send sequentially 1-by-1
+    let seqOk = 0;
+    let seqFail = 0;
+    for (let i = 0; i < targetRows.length; i++) {
+      const r = targetRows[i];
+      setSyncFeedbackTone('success');
+      setSyncFeedback(`⏳ Updating Google Sheet row ${i + 1}/${targetRows.length} (Row #${r.sheetRowIndex || '?'})...`);
+      const singleRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
+        action: 'updateOrderNo',
+        sheetRowIndex: r.sheetRowIndex,
+        timestamp: r.timestamp,
+        orderDate: r.orderDate,
+        customerName: r.customerName,
+        itemName: r.itemName,
+        color: r.color,
+        width: r.width,
+        unit: r.unit,
+        qty: r.qty,
+        rate: r.rate,
+        orderNo: cleanNo
+      });
+      if (singleRes.ok) {
+        seqOk++;
+        setSheetWriteStatusByRowId(prev => ({ ...prev, [r.orderId]: 'saved' }));
+      } else {
+        seqFail++;
+        setSheetWriteStatusByRowId(prev => ({ ...prev, [r.orderId]: 'error' }));
+        setSheetWriteErrorByRowId(prev => ({ ...prev, [r.orderId]: singleRes.message }));
+      }
+    }
+
+    setSyncFeedbackTone(seqFail === 0 ? 'success' : 'error');
+    setSyncFeedback(
+      seqFail === 0
+        ? `✓ Order No "${cleanNo}" saved to all ${seqOk} Google Sheet rows for ${anchor.customerName}!`
+        : `⚠️ Saved ${seqOk}/${targetRows.length} rows to Google Sheet (${seqFail} failed — click Retry on failed row).`
+    );
+    schedulePostWriteResync();
   };
 
   // Generate Order No for all pending rows in Product Order
@@ -1917,53 +2162,72 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     const nowStr = new Date().toLocaleString('en-IN');
     const newVal = editingOrderNo.value.trim();
 
-    let matchedRow: ProductOrderRow | undefined;
-
-    setAutomationRows(prev =>
-      prev.map(row => {
-        if (buildOrderGroupKey(row) === editingOrderNo.key) {
-          matchedRow = row;
-          return {
-            ...row,
-            orderNo: newVal,
-            orderNoTimestamp: nowStr,
-            statusAN: row.statusAN || 'Open'
-          };
-        }
-        return row;
-      })
+    const matchedRow = automationRowsRef.current.find(
+      row => buildOrderGroupKey(row) === editingOrderNo.key
     );
+    const oldOrderNo = (matchedRow?.orderNo || '').trim() || undefined;
+
+    setAutomationRows(prev => {
+      const next = prev.map(row =>
+        buildOrderGroupKey(row) === editingOrderNo.key
+          ? {
+              ...row,
+              orderNo: newVal,
+              orderNoTimestamp: nowStr,
+              statusAN: row.statusAN || 'Open'
+            }
+          : row
+      );
+      saveAutomationOrdersToStorage(next);
+      return next;
+    });
 
     if (matchedRow) {
-      setRawResponses(prev =>
-        prev.map(r => {
-          if (
-            r.customerName.trim().toLowerCase() === matchedRow!.customerName.trim().toLowerCase() &&
-            r.timestamp === matchedRow!.timestamp
-          ) {
-            return { ...r, orderNo: newVal, orderNoTimestamp: nowStr };
-          }
-          return r;
-        })
+      const normCust = matchedRow.customerName.trim().toLowerCase();
+      const matchingPoRows = rawResponsesRef.current.filter(
+        r =>
+          r.customerName.trim().toLowerCase() === normCust &&
+          r.timestamp === matchedRow.timestamp &&
+          (!oldOrderNo || !r.orderNo || r.orderNo.trim() === oldOrderNo)
       );
 
-      if (webAppUrl) {
-        const writeRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
-          action: 'updateOrderNo',
-          sheetRowIndex: matchedRow.sheetRowIndex,
-          timestamp: matchedRow.timestamp,
-          orderDate: matchedRow.orderDate,
-          customerName: matchedRow.customerName,
-          itemName: matchedRow.itemName,
-          qty: matchedRow.qty,
-          orderNo: newVal
-        });
-        setSyncFeedbackTone(writeRes.ok ? 'success' : 'error');
-        setSyncFeedback(
-          writeRes.ok
-            ? `✓ Order No for ${editingOrderNo.po || matchedRow?.customerName} set to "${newVal}" in App + Google Sheet Col S!`
-            : `⚠️ Saved in App, Google Sheet write error: ${writeRes.message}`
+      setRawResponses(prev => {
+        const matchSet = new Set(matchingPoRows.map(m => m.orderId));
+        const next = prev.map(r =>
+          matchSet.has(r.orderId) ? { ...r, orderNo: newVal, orderNoTimestamp: nowStr } : r
         );
+        rawResponsesRef.current = next;
+        saveOrdersToStorage(next);
+        return next;
+      });
+
+      if (webAppUrl) {
+        const rowsToPush = matchingPoRows.length > 0 ? matchingPoRows : [matchedRow];
+        let lastRes: { ok: boolean; message: string } = { ok: false, message: '' };
+        for (const r of rowsToPush) {
+          lastRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
+            action: 'updateOrderNo',
+            sheetRowIndex: r.sheetRowIndex,
+            timestamp: r.timestamp,
+            orderDate: r.orderDate,
+            customerName: r.customerName,
+            itemName: r.itemName,
+            color: r.color,
+            width: r.width,
+            unit: r.unit,
+            qty: r.qty,
+            rate: r.rate,
+            orderNo: newVal,
+            existingOrderNo: oldOrderNo
+          });
+        }
+        setSyncFeedbackTone(lastRes.ok ? 'success' : 'error');
+        setSyncFeedback(
+          lastRes.ok
+            ? `✓ Order No for ${editingOrderNo.po || matchedRow.customerName} set to "${newVal}" in App + Google Sheet Col S!`
+            : `⚠️ Saved in App, Google Sheet write error: ${lastRes.message}`
+        );
+        if (lastRes.ok) schedulePostWriteResync();
       } else {
         setSyncFeedbackTone('warning');
         setSyncFeedback(`⚠️ Order No "${newVal}" saved in App only! Configure "2-Way Sheet Write" in Settings for Google Sheet Col S write-back.`);
@@ -4221,6 +4485,9 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
             visibleCols={visibleColsByTab.product_order}
             isFullWidth={isFullWidth}
             onGenerateOrderNo={handleGenerateOrderNo}
+            onAssignGroupOrderNo={handleAssignOrderNoToCustomerGroup}
+            sheetWriteStatusByRowId={sheetWriteStatusByRowId}
+            sheetWriteErrorByRowId={sheetWriteErrorByRowId}
             onGenerateAllPending={handleGenerateAllPendingOrderNo}
             onDeleteRow={handleDeleteItem}
             onClearAllRows={handleClearAllProductOrders}

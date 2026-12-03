@@ -2888,7 +2888,19 @@ function doPost(e) {
       var poSheet = ss.getSheetByName(PO_SHEET_NAME);
       if (!poSheet) return jsonReply_(false, "Sheet not found: " + PO_SHEET_NAME);
 
-      var targetRow = findMatchingRow_(poSheet, payload.sheetRowIndex, payload.timestamp, payload.customerName, payload.itemName, null, payload.orderDate);
+      var preferBlank = !payload.existingOrderNo;
+      var targetRow = findMatchingRow_(
+        poSheet,
+        payload.sheetRowIndex,
+        payload.timestamp,
+        payload.customerName,
+        payload.itemName,
+        payload.existingOrderNo || null,
+        payload.orderDate,
+        payload.color,
+        payload.qty,
+        preferBlank
+      );
       if (targetRow <= 1) {
         return jsonReply_(false, "Matching row not found in " + PO_SHEET_NAME + " for " + (payload.customerName || "unknown"));
       }
@@ -2897,27 +2909,81 @@ function doPost(e) {
       poSheet.getRange(targetRow, 19).setValue(payload.orderNo || "");
       SpreadsheetApp.flush();
 
-      // Also sync to Product Automation if orderNo is assigned
-      var paSheet = ss.getSheetByName(PA_SHEET_NAME);
-      if (paSheet && payload.orderNo) {
-        var paRow = findMatchingRow_(paSheet, null, payload.timestamp, payload.customerName, payload.itemName, payload.orderNo, payload.orderDate);
-        if (paRow > 1) {
-          paSheet.getRange(paRow, 19).setValue(payload.orderNo);
-        } else {
-          // Copy cols A:S from Product Order row into Product Automation
-          var rowVals = poSheet.getRange(targetRow, 1, 1, 19).getValues()[0];
-          var newPaRow = new Array(43).fill("");
-          for (var c = 0; c < 19; c++) newPaRow[c] = rowVals[c];
-          newPaRow[18] = payload.orderNo;
-          newPaRow[24] = "APPROVED";
-          newPaRow[25] = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm:ss");
-          newPaRow[38] = "Open"; // Col AM
-          paSheet.appendRow(newPaRow);
+      // Also sync to Product Automation if orderNo is assigned (non-blocking & fast realLastRow scan)
+      try {
+        var paSheet = ss.getSheetByName(PA_SHEET_NAME);
+        if (paSheet && payload.orderNo) {
+          var paRow = findMatchingRow_(
+            paSheet,
+            null,
+            payload.timestamp,
+            payload.customerName,
+            payload.itemName,
+            payload.orderNo,
+            payload.orderDate,
+            null,
+            null,
+            false
+          );
+          if (paRow > 1) {
+            paSheet.getRange(paRow, 19).setValue(payload.orderNo);
+          } else {
+            // Copy cols A:S from Product Order row into Product Automation
+            var rowVals = poSheet.getRange(targetRow, 1, 1, 19).getValues()[0];
+            var newPaRow = new Array(43).fill("");
+            for (var c = 0; c < 19; c++) newPaRow[c] = rowVals[c];
+            newPaRow[18] = payload.orderNo;
+            newPaRow[24] = "APPROVED";
+            newPaRow[25] = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm:ss");
+            newPaRow[38] = "Open"; // Col AM
+            paSheet.appendRow(newPaRow);
+          }
+          SpreadsheetApp.flush();
         }
-        SpreadsheetApp.flush();
+      } catch (paSyncErr) {
+        // Product Order Col S is already saved & flushed
       }
 
-      return jsonReply_(true, "Order No '" + payload.orderNo + "' saved to " + PO_SHEET_NAME + " Row #" + targetRow + " (Col S)");
+      return jsonReplyExtra_(true, "Order No '" + payload.orderNo + "' saved to " + PO_SHEET_NAME + " Row #" + targetRow + " (Col S)", {
+        updatedRow: targetRow
+      });
+    }
+
+    if (action === "updateOrderNoBatch") {
+      var poSheetBatch = ss.getSheetByName(PO_SHEET_NAME);
+      if (!poSheetBatch) return jsonReply_(false, "Sheet not found: " + PO_SHEET_NAME);
+      var batchList = payload.rows || [];
+      if (!batchList.length) return jsonReply_(false, "No rows provided in batch.");
+
+      var updatedRows = [];
+      var successCount = 0;
+      for (var bi = 0; bi < batchList.length; bi++) {
+        var bItem = batchList[bi] || {};
+        var bRow = findMatchingRow_(
+          poSheetBatch,
+          bItem.sheetRowIndex,
+          bItem.timestamp,
+          bItem.customerName,
+          bItem.itemName,
+          bItem.existingOrderNo || null,
+          bItem.orderDate,
+          bItem.color,
+          bItem.qty,
+          !bItem.existingOrderNo
+        );
+        if (bRow > 1) {
+          poSheetBatch.getRange(bRow, 19).setValue(bItem.orderNo || "");
+          updatedRows.push({ sheetRowIndex: bRow, orderNo: bItem.orderNo || "", ok: true });
+          successCount++;
+        } else {
+          updatedRows.push({ sheetRowIndex: bItem.sheetRowIndex, orderNo: bItem.orderNo || "", ok: false, message: "Row not matched" });
+        }
+      }
+      SpreadsheetApp.flush();
+
+      return jsonReplyExtra_(successCount > 0, "Updated " + successCount + "/" + batchList.length + " rows in " + PO_SHEET_NAME, {
+        updatedRows: updatedRows
+      });
     }
 
     if (action === "updateDispatchQty") {
@@ -3315,62 +3381,136 @@ function doPost(e) {
   }
 }
 
-function findMatchingRow_(sheet, sheetRowIndex, timestamp, customerName, itemName, orderNo, orderDate) {
+function getRealLastDataRow_(sheet) {
   var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return lastRow;
+  // Read only Col B (Customer Name) so sheets with 100k+ trailing FALSE checkboxes don't scan empty rows
+  var colB = sheet.getRange(1, 2, lastRow, 1).getValues();
+  for (var r = colB.length - 1; r >= 1; r--) {
+    if (String(colB[r][0] || "").trim() !== "") {
+      return r + 1;
+    }
+  }
+  return 1;
+}
+
+function findMatchingRow_(sheet, sheetRowIndex, timestamp, customerName, itemName, orderNo, orderDate, color, qty, preferBlankOrderNo) {
+  var lastRow = getRealLastDataRow_(sheet);
   if (lastRow < 2) return -1;
 
   var norm = function(v) { return String(v || "").replace(/\\s+/g, " ").trim().toLowerCase(); };
+  var normItem = function(v) { return norm(v).replace(/^\\d+\\)\\s*/, ""); };
+  var parseNumVal = function(v) {
+    var n = parseFloat(String(v || "").replace(/,/g, "").trim());
+    return isNaN(n) ? 0 : n;
+  };
+
   var wantCust = norm(customerName);
   var wantTs = norm(timestamp);
-  var wantItem = norm(itemName);
+  var wantItem = normItem(itemName);
   var wantOrder = norm(orderNo);
   var wantDate = norm(orderDate);
+  var wantColor = norm(color);
+  var hasWantQty = qty !== undefined && qty !== null && String(qty).trim() !== "";
+  var wantQty = hasWantQty ? parseNumVal(qty) : 0;
 
-  // 1. Fast direct check if sheetRowIndex is supplied (verify customer + item OR timestamp)
+  var rowMatchesItem = function(rItemRaw) {
+    if (!wantItem) return true;
+    var rIt = normItem(rItemRaw);
+    if (!rIt) return false;
+    return rIt === wantItem || rIt.indexOf(wantItem) !== -1 || wantItem.indexOf(rIt) !== -1;
+  };
+
+  // 1. Fast direct check if sheetRowIndex is supplied (verify customer + item/timestamp)
   if (sheetRowIndex && sheetRowIndex >= 2 && sheetRowIndex <= lastRow) {
     var rVals = sheet.getRange(sheetRowIndex, 1, 1, 19).getDisplayValues()[0];
     var rowCust = norm(rVals[1]);
-    var rowItem = norm(rVals[4]);
     var rowTs = norm(rVals[0]);
+    var rowColor = norm(rVals[5]);
+    var rowQty = parseNumVal(rVals[8]);
     if (
       (!wantCust || rowCust === wantCust) &&
-      ((!wantItem || rowItem.indexOf(wantItem) !== -1 || wantItem.indexOf(rowItem) !== -1) ||
-       (!wantTs || rowTs === wantTs))
+      (rowMatchesItem(rVals[4]) || (!wantTs || rowTs === wantTs)) &&
+      (!wantColor || !rowColor || rowColor === wantColor) &&
+      (!hasWantQty || rowQty === wantQty)
     ) {
       return sheetRowIndex;
     }
+
+    // 1b. Proximity window +/- 15 rows around sheetRowIndex (handles small empty-row shifts cleanly)
+    var winStart = Math.max(2, sheetRowIndex - 15);
+    var winEnd = Math.min(lastRow, sheetRowIndex + 15);
+    var winData = sheet.getRange(winStart, 1, winEnd - winStart + 1, 19).getDisplayValues();
+    for (var w = 0; w < winData.length; w++) {
+      var wRow = winData[w];
+      if (
+        norm(wRow[1]) === wantCust &&
+        (!wantTs || norm(wRow[0]) === wantTs) &&
+        rowMatchesItem(wRow[4]) &&
+        (!wantColor || norm(wRow[5]) === wantColor) &&
+        (!hasWantQty || parseNumVal(wRow[8]) === wantQty)
+      ) {
+        if (!preferBlankOrderNo || norm(wRow[18]) === "") {
+          return winStart + w;
+        }
+      }
+    }
   }
 
-  // 2. Fallback scan from newest row to oldest
+  // 2. Full scan within real populated rows (Pass A: exact item + color + qty, Pass B: item + timestamp, Pass C: orderNo)
   var data = sheet.getRange(2, 1, lastRow - 1, 19).getDisplayValues();
+
+  // Pass A: Exact Customer + Timestamp + Item + Color + Qty (prefer blank Col S if assigning)
+  var bestExact = -1;
+  var bestItemOnly = -1;
   for (var i = data.length - 1; i >= 0; i--) {
     var row = data[i];
     var cName = norm(row[1]);
     var rTs = norm(row[0]);
-    var rDate = norm(row[2]);
-    var rItem = norm(row[4]);
+    var rColor = norm(row[5]);
+    var rQty = parseNumVal(row[8]);
     var rOrder = norm(row[18]);
 
     if (wantOrder && rOrder === wantOrder && (!wantCust || cName === wantCust)) {
-      return i + 2;
-    }
-    if (wantCust && cName === wantCust && wantTs && rTs === wantTs) {
-      if (!wantItem || rItem.indexOf(wantItem) !== -1 || wantItem.indexOf(rItem) !== -1) {
+      if (!wantItem || rowMatchesItem(row[4])) {
         return i + 2;
       }
     }
+
+    if (wantCust && cName === wantCust && (!wantTs || rTs === wantTs) && rowMatchesItem(row[4])) {
+      var colorOk = !wantColor || rColor === wantColor;
+      var qtyOk = !hasWantQty || rQty === wantQty;
+      if (colorOk && qtyOk) {
+        if (!preferBlankOrderNo || rOrder === "") {
+          return i + 2;
+        }
+        if (bestExact === -1) bestExact = i + 2;
+      } else if (!wantColor && !hasWantQty) {
+        if (!preferBlankOrderNo || rOrder === "") {
+          if (bestItemOnly === -1) bestItemOnly = i + 2;
+        }
+      }
+    }
   }
+  if (bestExact > 1) return bestExact;
+  if (bestItemOnly > 1) return bestItemOnly;
 
   // 3. Relaxed fallback if CSV timestamp format differed slightly from Sheet display value
   if (wantCust && wantItem) {
     for (var j = data.length - 1; j >= 0; j--) {
       var row2 = data[j];
+      var r2Color = norm(row2[5]);
+      var r2Qty = parseNumVal(row2[8]);
       if (
         norm(row2[1]) === wantCust &&
-        (norm(row2[4]).indexOf(wantItem) !== -1 || wantItem.indexOf(norm(row2[4])) !== -1) &&
-        (!wantDate || norm(row2[2]) === wantDate)
+        rowMatchesItem(row2[4]) &&
+        (!wantDate || norm(row2[2]) === wantDate) &&
+        (!wantColor || r2Color === wantColor) &&
+        (!hasWantQty || r2Qty === wantQty)
       ) {
-        return j + 2;
+        if (!preferBlankOrderNo || norm(row2[18]) === "") {
+          return j + 2;
+        }
       }
     }
   }
