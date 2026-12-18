@@ -843,13 +843,29 @@ async function executeSingleSheetWrite(
         }
         return result;
       } catch {
-        if (rawText.includes('ServiceLogin') || rawText.includes('<!DOCTYPE html>')) {
+        const lower = rawText.toLowerCase();
+        if (lower.includes('servicelogin') || lower.includes('<html') || lower.includes('<!doctype')) {
           return {
             ok: false,
-            message: 'Web App permission error: Deploy with Who has access = "Anyone".'
+            message: 'Web App permission or script error: Deploy with Who has access = "Anyone" and re-publish New version.'
           };
         }
-        return { ok: true, message: 'Synced to Google Sheet!' };
+        if (
+          lower.includes('exception') ||
+          lower.includes('typeerror') ||
+          lower.includes('referenceerror') ||
+          lower.includes('syntaxerror') ||
+          lower.includes('error')
+        ) {
+          return {
+            ok: false,
+            message: rawText.trim().slice(0, 180)
+          };
+        }
+        return {
+          ok: false,
+          message: 'Unexpected response from Apps Script Web App. Please re-deploy latest Web App Script (New version).'
+        };
       }
     } catch (err: any) {
       lastResult = {

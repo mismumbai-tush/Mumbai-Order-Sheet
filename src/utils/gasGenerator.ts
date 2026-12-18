@@ -2869,6 +2869,7 @@ function doGet(e) {
   return ContentService
     .createTextOutput(JSON.stringify({
       ok: true,
+      version: "2026-12-18-v3",
       service: "GINZA FMS 2-Way Sync",
       spreadsheetId: FMS_SPREADSHEET_ID,
       timestamp: new Date().toISOString()
@@ -3006,15 +3007,16 @@ function doPost(e) {
         return jsonReply_(false, "Matching row not found in " + PA_SHEET_NAME + " for " + (payload.customerName || "unknown"));
       }
 
-      var newDispVal = Number(payload.dispatchQty) || 0;
+      var parsedDisp = Number(payload.dispatchQty);
+      var newDispVal = isNaN(parsedDisp) ? 0 : parsedDisp;
       var rawItemsCell = String(paSheet.getRange(targetRow, 5).getDisplayValue() || "");
-      var itemLines = rawItemsCell ? rawItemsCell.split(/\r?\n/) : [];
+      var itemLines = rawItemsCell ? rawItemsCell.split(/\\r?\\n/) : [];
 
       if (itemLines.length > 1) {
-        var normIt = function(v) { return String(v || "").replace(/^\d+\)\s*/, "").replace(/\s+/g, " ").trim().toLowerCase(); };
+        var normIt = function(v) { return String(v || "").replace(/^\\d+\\)\\s*/, "").replace(/\\s+/g, " ").trim().toLowerCase(); };
         var wantIt = normIt(payload.itemName);
-        var colorLines = String(paSheet.getRange(targetRow, 6).getDisplayValue() || "").split(/\r?\n/);
-        var wantCol = String(payload.color || "").replace(/\s+/g, " ").trim().toLowerCase();
+        var colorLines = String(paSheet.getRange(targetRow, 6).getDisplayValue() || "").split(/\\r?\\n/);
+        var wantCol = String(payload.color || "").replace(/\\s+/g, " ").trim().toLowerCase();
 
         var matchIdx = -1;
         if (
@@ -3031,7 +3033,7 @@ function doPost(e) {
         if (matchIdx === -1 && wantIt) {
           for (var li = 0; li < itemLines.length; li++) {
             var cIt = normIt(itemLines[li]);
-            var cCol = String(colorLines[li] || "").replace(/\s+/g, " ").trim().toLowerCase();
+            var cCol = String(colorLines[li] || "").replace(/\\s+/g, " ").trim().toLowerCase();
             if (cIt === wantIt || cIt.indexOf(wantIt) !== -1 || wantIt.indexOf(cIt) !== -1) {
               if (!wantCol || !cCol || cCol === wantCol) {
                 matchIdx = li;
@@ -3044,11 +3046,11 @@ function doPost(e) {
         if (matchIdx === -1) matchIdx = 0;
 
         var rawDispCell = String(paSheet.getRange(targetRow, 21).getDisplayValue() || "");
-        var dispLines = rawDispCell ? rawDispCell.split(/\r?\n/) : [];
+        var dispLines = rawDispCell ? rawDispCell.split(/\\r?\\n/) : [];
         while (dispLines.length < itemLines.length) dispLines.push("0");
         dispLines[matchIdx] = String(newDispVal);
 
-        paSheet.getRange(targetRow, 21).setValue(dispLines.join("\n"));
+        paSheet.getRange(targetRow, 21).setValue(dispLines.join("\\n"));
       } else {
         // Col U (21) = Dispatch Qnt (single-item row)
         paSheet.getRange(targetRow, 21).setValue(newDispVal);

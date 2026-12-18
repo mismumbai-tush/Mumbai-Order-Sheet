@@ -116,6 +116,21 @@ const LOCAL_STORAGE_COL_AQ_KEY = 'ginza_fms_col_aq_delivery_status_v1';
 const LOCAL_STORAGE_COL_T_KEY = 'ginza_fms_col_t_emails_v1';
 const LOCAL_STORAGE_COL_AK_KEY = 'ginza_fms_col_ak_transporters_v1';
 const LOCAL_STORAGE_DISPATCH_HISTORY_KEY = 'ginza_fms_dispatch_history_v1';
+const LOCAL_STORAGE_PENDING_DISPATCH_KEY = 'ginza_fms_pending_dispatch_v1';
+
+interface PendingDispatchEntry {
+  value: number;
+  updatedAt: number;
+  status: 'saving' | 'saved' | 'error';
+  orderKey: string;
+  itemId?: string;
+  itemName: string;
+  color: string;
+  width: string;
+  qty?: number;
+  lineIndex?: number;
+  errorMsg?: string;
+}
 
 const buildItemDispatchKey = (
   orderKey: string,
@@ -228,6 +243,7 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   const [showTwoWaySyncModal, setShowTwoWaySyncModal] = useState(false);
   const [copiedWebAppScript, setCopiedWebAppScript] = useState(false);
   const [testingWebApp, setTestingWebApp] = useState(false);
+  const [testWebAppMessage, setTestWebAppMessage] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     if (twoWaySyncOpenTrigger && twoWaySyncOpenTrigger > 0) {
@@ -325,9 +341,59 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   const recentLocalAssignedRef = useRef<Map<string, { orderNo: string; orderNoTimestamp?: string; assignedAt: number; confirmedInSheet: boolean }>>(new Map());
   const postWriteResyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dispatchDrafts, setDispatchDrafts] = useState<Record<string, string>>({});
-  const [dispatchWriteStatusByItemKey, setDispatchWriteStatusByItemKey] = useState<Record<string, 'saving' | 'saved' | 'error'>>({});
-  const [dispatchWriteErrorByItemKey, setDispatchWriteErrorByItemKey] = useState<Record<string, string>>({});
-  const recentLocalDispatchRef = useRef<Map<string, { value: number; updatedAt: number; status: 'saving' | 'saved' | 'error' }>>(new Map());
+  const loadInitialPendingDispatches = (): Map<string, PendingDispatchEntry> => {
+    const map = new Map<string, PendingDispatchEntry>();
+    try {
+      const raw = localStorage.getItem(LOCAL_STORAGE_PENDING_DISPATCH_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, PendingDispatchEntry>;
+        const now = Date.now();
+        Object.entries(parsed).forEach(([k, v]) => {
+          if (!v || typeof v.value !== 'number') return;
+          const age = now - (v.updatedAt || 0);
+          if (v.status === 'saving' && age < 600000) {
+            map.set(k, v);
+          } else if (v.status === 'error' && age < 86400000) {
+            map.set(k, v);
+          } else if (v.status === 'saved' && age < 120000) {
+            map.set(k, v);
+          }
+        });
+      }
+    } catch {}
+    return map;
+  };
+  const recentLocalDispatchRef = useRef<Map<string, PendingDispatchEntry>>(loadInitialPendingDispatches());
+  const persistRecentLocalDispatch = () => {
+    try {
+      if (recentLocalDispatchRef.current.size === 0) {
+        localStorage.removeItem(LOCAL_STORAGE_PENDING_DISPATCH_KEY);
+      } else {
+        const obj: Record<string, PendingDispatchEntry> = {};
+        recentLocalDispatchRef.current.forEach((v, k) => {
+          obj[k] = v;
+        });
+        localStorage.setItem(LOCAL_STORAGE_PENDING_DISPATCH_KEY, JSON.stringify(obj));
+      }
+    } catch {}
+  };
+  const [dispatchWriteStatusByItemKey, setDispatchWriteStatusByItemKey] = useState<Record<string, 'saving' | 'saved' | 'error'>>(() => {
+    const init: Record<string, 'saving' | 'saved' | 'error'> = {};
+    recentLocalDispatchRef.current.forEach((v, k) => {
+      init[k] = v.status;
+    });
+    return init;
+  });
+  const [dispatchWriteErrorByItemKey, setDispatchWriteErrorByItemKey] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    recentLocalDispatchRef.current.forEach((v, k) => {
+      if (v.errorMsg) init[k] = v.errorMsg;
+    });
+    return init;
+  });
+  const dispatchWriteStatusRef = useRef<Record<string, 'saving' | 'saved' | 'error'>>({});
+  dispatchWriteStatusRef.current = dispatchWriteStatusByItemKey;
+  const inFlightReplayKeysRef = useRef<Set<string>>(new Set());
 
   // Hydrate operational columns (W..AN, U Dispatch) from Product Automation sheet rows
   const hydrateFromAutomationRows = (rows: ProductOrderRow[], replaceFromSheet = false) => {
@@ -376,12 +442,14 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
       }
     });
 
-    // Preserve active/recent local Col U Dispatch Qty edits so 60s background sync NEVER erases what the user just typed
+    // Preserve active/recent local Col U Dispatch Qty edits across 60s sync & page refresh until Google Sheet CSV confirms
     const nowHydrateMs = Date.now();
+    let changedPending = false;
     recentLocalDispatchRef.current.forEach((entry, itemKey) => {
       const sheetVal = nextDispatch[itemKey] ?? 0;
       if (entry.status === 'saved' && Math.abs(sheetVal - entry.value) < 0.0001) {
         recentLocalDispatchRef.current.delete(itemKey);
+        changedPending = true;
         return;
       }
       const isFresh = nowHydrateMs - entry.updatedAt < 120000;
@@ -389,8 +457,12 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         nextDispatch[itemKey] = entry.value;
       } else {
         recentLocalDispatchRef.current.delete(itemKey);
+        changedPending = true;
       }
     });
+    if (changedPending) {
+      persistRecentLocalDispatch();
+    }
 
     if (replaceFromSheet) {
       setColWStatuses(nextW);
@@ -525,10 +597,46 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
           return r;
         });
         liveSyncCompletedRef.current = true;
+        automationRowsRef.current = mergedPA;
         setAutomationRows(mergedPA);
         saveAutomationOrdersToStorage(mergedPA);
         hydrateFromAutomationRows(res.automationRows, true);
         setIsAutomationHydrated(true);
+
+        // Auto-replay any interrupted ('saving') Col U edits that didn't finish before a browser refresh
+        recentLocalDispatchRef.current.forEach((entry, ik) => {
+          if (
+            entry.status === 'saving' &&
+            !inFlightReplayKeysRef.current.has(ik) &&
+            !dispatchPushTimersRef.current[ik]
+          ) {
+            const remoteRow = res.automationRows.find(
+              r => buildItemDispatchKey(buildOrderGroupKey(r), r) === ik
+            );
+            const remoteVal = Number(remoteRow?.dispatchQty) || 0;
+            if (remoteRow && Math.abs(remoteVal - entry.value) < 0.0001) {
+              recentLocalDispatchRef.current.delete(ik);
+              persistRecentLocalDispatch();
+              setDispatchWriteStatusByItemKey(prev => ({ ...prev, [ik]: 'saved' }));
+            } else if (entry.orderKey && entry.itemName) {
+              inFlightReplayKeysRef.current.add(ik);
+              commitDispatchToGoogleSheet(
+                entry.orderKey,
+                {
+                  id: entry.itemId,
+                  itemName: entry.itemName,
+                  color: entry.color,
+                  width: entry.width,
+                  qty: entry.qty
+                },
+                entry.value,
+                entry.lineIndex
+              ).finally(() => {
+                inFlightReplayKeysRef.current.delete(ik);
+              });
+            }
+          }
+        });
       } else {
         setIsAutomationHydrated(true);
       }
@@ -602,6 +710,21 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     }, 60000);
     return () => clearInterval(interval);
   }, [autoSyncEnabled]);
+
+  // Warn before accidental browser refresh while Google Sheet writes are actively in flight
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasPendingTimers = Object.keys(dispatchPushTimersRef.current).length > 0;
+      const hasActiveDispatchSave = Object.values(dispatchWriteStatusRef.current).some(s => s === 'saving');
+      const hasActiveOrderSave = Object.values(sheetWriteStatusRef.current).some(s => s === 'saving');
+      if (hasPendingTimers || hasActiveDispatchSave || hasActiveOrderSave) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
 
   // Purge legacy Delhi dummy data, re-fetch live Google Sheet
   const handlePurgeDelhiAndLockQuery = async () => {
@@ -1327,7 +1450,7 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   // Debounce timers for pushing Col U Dispatch Qty to Google Sheet
   const dispatchPushTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
-  // Push Col U Dispatch Qty to Google Sheet with status feedback + retry protection
+  // Push Col U Dispatch Qty to Google Sheet with persistent pending state + retry protection
   const commitDispatchToGoogleSheet = async (
     orderKey: string,
     item: { id?: string; itemName: string; color: string; width: string; qty?: number },
@@ -1336,27 +1459,83 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   ) => {
     const itemKey = buildItemDispatchKey(orderKey, item);
     if (!webAppUrl || !webAppUrl.trim().startsWith('https://script.google.com/')) {
-      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saved' });
+      recentLocalDispatchRef.current.set(itemKey, {
+        value: val,
+        updatedAt: Date.now(),
+        status: 'saved',
+        orderKey,
+        itemId: item.id,
+        itemName: item.itemName,
+        color: item.color,
+        width: item.width,
+        qty: item.qty,
+        lineIndex
+      });
+      persistRecentLocalDispatch();
+      setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saved' }));
       setSyncFeedbackTone('warning');
       setSyncFeedback(`⚠️ Dispatch Qty (${val}) saved in App only! Configure "2-Way Sheet Write" in Settings to sync Google Sheet Col U.`);
       return;
     }
 
-    const targetRow =
-      automationRowsRef.current.find(r => r.orderId === item.id) ||
-      automationRowsRef.current.find(
+    const findMatchingTarget = (list: ProductOrderRow[]) =>
+      list.find(r => item.id && r.orderId === item.id) ||
+      list.find(
+        r =>
+          buildOrderGroupKey(r) === orderKey &&
+          r.itemName.trim().toLowerCase() === item.itemName.trim().toLowerCase() &&
+          (r.color || '').trim().toLowerCase() === (item.color || '').trim().toLowerCase()
+      ) ||
+      list.find(
         r =>
           buildOrderGroupKey(r) === orderKey &&
           r.itemName.trim().toLowerCase() === item.itemName.trim().toLowerCase()
       ) ||
-      automationRowsRef.current.find(r => buildOrderGroupKey(r) === orderKey);
+      list.find(r => buildOrderGroupKey(r) === orderKey);
 
-    if (!targetRow) return;
+    const targetRow =
+      findMatchingTarget(automationRowsRef.current) ||
+      findMatchingTarget(rawResponsesRef.current);
+
+    if (!targetRow) {
+      const missingMsg = 'Order row still loading from Google Sheet. Click Retry after sync finishes.';
+      recentLocalDispatchRef.current.set(itemKey, {
+        value: val,
+        updatedAt: Date.now(),
+        status: 'error',
+        orderKey,
+        itemId: item.id,
+        itemName: item.itemName,
+        color: item.color,
+        width: item.width,
+        qty: item.qty,
+        lineIndex,
+        errorMsg: missingMsg
+      });
+      persistRecentLocalDispatch();
+      setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'error' }));
+      setDispatchWriteErrorByItemKey(prev => ({ ...prev, [itemKey]: missingMsg }));
+      setSyncFeedbackTone('error');
+      setSyncFeedback(`⚠️ Could not save Dispatch Qty (${val}) for ${item.itemName}: ${missingMsg}`);
+      return;
+    }
 
     const isAutoRowId = String(targetRow.orderId || '').startsWith('ORD-AUTO-');
     const paSheetRowIndex = isAutoRowId ? targetRow.sheetRowIndex : undefined;
 
-    recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saving' });
+    recentLocalDispatchRef.current.set(itemKey, {
+      value: val,
+      updatedAt: Date.now(),
+      status: 'saving',
+      orderKey,
+      itemId: item.id,
+      itemName: item.itemName,
+      color: item.color,
+      width: item.width,
+      qty: item.qty ?? targetRow.qty,
+      lineIndex
+    });
+    persistRecentLocalDispatch();
     setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
     setDispatchWriteErrorByItemKey(prev => {
       const next = { ...prev };
@@ -1382,13 +1561,38 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     });
 
     if (writeRes.ok) {
-      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saved' });
+      recentLocalDispatchRef.current.set(itemKey, {
+        value: val,
+        updatedAt: Date.now(),
+        status: 'saved',
+        orderKey,
+        itemId: item.id,
+        itemName: item.itemName,
+        color: item.color,
+        width: item.width,
+        qty: item.qty ?? targetRow.qty,
+        lineIndex
+      });
+      persistRecentLocalDispatch();
       setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saved' }));
       setSyncFeedbackTone('success');
       setSyncFeedback(`✓ Dispatch Qty (${val}) for ${item.itemName} saved to Google Sheet Col U! (${writeRes.message})`);
       schedulePostWriteResync();
     } else {
-      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'error' });
+      recentLocalDispatchRef.current.set(itemKey, {
+        value: val,
+        updatedAt: Date.now(),
+        status: 'error',
+        orderKey,
+        itemId: item.id,
+        itemName: item.itemName,
+        color: item.color,
+        width: item.width,
+        qty: item.qty ?? targetRow.qty,
+        lineIndex,
+        errorMsg: writeRes.message
+      });
+      persistRecentLocalDispatch();
       setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'error' }));
       setDispatchWriteErrorByItemKey(prev => ({ ...prev, [itemKey]: writeRes.message }));
       setSyncFeedbackTone('error');
@@ -1396,7 +1600,7 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     }
   };
 
-  // Handle changing Dispatch Qty in Col U (smooth draft typing + instant local state + debounced Google Sheet push)
+  // Handle changing Dispatch Qty in Col U (smooth draft typing + persistent pending lock + debounced Google Sheet push)
   const handleDispatchChange = (
     orderKey: string,
     item: { id?: string; itemName: string; color: string; width: string; qty?: number },
@@ -1410,7 +1614,19 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     const parsedNum = trimmed === '' ? 0 : Number(trimmed);
     const val = isNaN(parsedNum) ? 0 : parsedNum;
 
-    recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saving' });
+    recentLocalDispatchRef.current.set(itemKey, {
+      value: val,
+      updatedAt: Date.now(),
+      status: 'saving',
+      orderKey,
+      itemId: item.id,
+      itemName: item.itemName,
+      color: item.color,
+      width: item.width,
+      qty: item.qty,
+      lineIndex
+    });
+    persistRecentLocalDispatch();
     setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
 
     setDispatchRecords(prev => {
@@ -1443,7 +1659,7 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     dispatchPushTimersRef.current[itemKey] = setTimeout(() => {
       delete dispatchPushTimersRef.current[itemKey];
       commitDispatchToGoogleSheet(orderKey, item, val, lineIndex);
-    }, 900);
+    }, 450);
   };
 
   // Immediate commit on blur or Enter for Col U Dispatch Qty
@@ -1643,7 +1859,22 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         : prev
     );
 
-    recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'saving' });
+    const itemIdxInOrder = order.items.findIndex(it => it.id === item.id);
+    const resolvedLineIdx = itemIdxInOrder >= 0 ? itemIdxInOrder : undefined;
+
+    recentLocalDispatchRef.current.set(itemKey, {
+      value: newTotalDispatched,
+      updatedAt: Date.now(),
+      status: 'saving',
+      orderKey: order.orderKey,
+      itemId: item.id,
+      itemName: item.itemName,
+      color: item.color,
+      width: item.width,
+      qty: item.qty,
+      lineIndex: resolvedLineIdx
+    });
+    persistRecentLocalDispatch();
     setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
 
     setIsSavingLedger(true);
@@ -1655,7 +1886,6 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         automationRowsRef.current.find(r => r.orderId === item.id) ||
         automationRowsRef.current.find(r => buildOrderGroupKey(r) === order.orderKey);
       const isAutoRowId = String(targetRow?.orderId || '').startsWith('ORD-AUTO-');
-      const itemIdxInOrder = order.items.findIndex(it => it.id === item.id);
       const writeRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
         action: 'updateDispatchQty',
         sheetRowIndex: isAutoRowId ? targetRow?.sheetRowIndex : undefined,
@@ -1666,16 +1896,41 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         color: item.color,
         qty: item.qty,
         orderNo: order.orderNo,
-        lineIndex: itemIdxInOrder >= 0 ? itemIdxInOrder : undefined,
+        lineIndex: resolvedLineIdx,
         dispatchQty: newTotalDispatched
       });
       if (writeRes.ok) {
-        recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'saved' });
+        recentLocalDispatchRef.current.set(itemKey, {
+          value: newTotalDispatched,
+          updatedAt: Date.now(),
+          status: 'saved',
+          orderKey: order.orderKey,
+          itemId: item.id,
+          itemName: item.itemName,
+          color: item.color,
+          width: item.width,
+          qty: item.qty,
+          lineIndex: resolvedLineIdx
+        });
+        persistRecentLocalDispatch();
         setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saved' }));
         sheetMsg = ' | Sheet Col U synced ✓';
         schedulePostWriteResync();
       } else {
-        recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'error' });
+        recentLocalDispatchRef.current.set(itemKey, {
+          value: newTotalDispatched,
+          updatedAt: Date.now(),
+          status: 'error',
+          orderKey: order.orderKey,
+          itemId: item.id,
+          itemName: item.itemName,
+          color: item.color,
+          width: item.width,
+          qty: item.qty,
+          lineIndex: resolvedLineIdx,
+          errorMsg: writeRes.message
+        });
+        persistRecentLocalDispatch();
         setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'error' }));
         setDispatchWriteErrorByItemKey(prev => ({ ...prev, [itemKey]: writeRes.message }));
         sheetMsg = ` | Sheet: ${writeRes.message}`;
@@ -6258,28 +6513,58 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
                 )}
               </div>
 
+              {testWebAppMessage && (
+                <div
+                  className={`p-2.5 rounded-lg border text-[11px] font-medium ${
+                    testWebAppMessage.tone === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : testWebAppMessage.tone === 'warning'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-rose-50 border-rose-200 text-rose-900'
+                  }`}
+                >
+                  {testWebAppMessage.text}
+                </div>
+              )}
+
               <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
                 <button
                   type="button"
                   disabled={testingWebApp || !webAppUrl.trim().startsWith('https://script.google.com/')}
                   onClick={async () => {
                     setTestingWebApp(true);
+                    setTestWebAppMessage(null);
                     try {
-                      const resp = await fetch(webAppUrl.trim(), { redirect: 'follow' });
+                      const resp = await fetch(webAppUrl.trim(), { redirect: 'follow', cache: 'no-store' });
                       const data = await resp.json();
                       if (data.ok) {
-                        setSyncFeedbackTone('success');
-                        setSyncFeedback('✓ 2-Way Apps Script Web App Verified & Connected!');
+                        if (data.version === '2026-12-18-v3') {
+                          setTestWebAppMessage({
+                            tone: 'success',
+                            text: '✓ Latest Apps Script Web App (v3) verified & connected! Col U Dispatch Qty, multi-item lines & Col S Order No write-back are active.'
+                          });
+                          setSyncFeedbackTone('success');
+                          setSyncFeedback('✓ 2-Way Apps Script Web App (v3) Verified & Connected!');
+                        } else {
+                          const msg = '⚠️ Connected, but your deployed Google Apps Script is an OLD version! Please click "Copy Web App Script" above, paste it in Extensions → Apps Script, and re-deploy (Deploy → Manage deployments → Edit → New version) so Col U Dispatch Qty saves reliably.';
+                          setTestWebAppMessage({ tone: 'warning', text: msg });
+                          setSyncFeedbackTone('warning');
+                          setSyncFeedback(msg);
+                        }
                       } else {
+                        const msg = 'Web App responded, please verify spreadsheet permissions.';
+                        setTestWebAppMessage({ tone: 'warning', text: msg });
                         setSyncFeedbackTone('warning');
-                        setSyncFeedback('Web App responded, please verify spreadsheet permissions.');
+                        setSyncFeedback(msg);
                       }
                     } catch (err: any) {
+                      const msg = `Web App ping failed: ${err?.message || 'Ensure access is set to Anyone'}`;
+                      setTestWebAppMessage({ tone: 'error', text: msg });
                       setSyncFeedbackTone('error');
-                      setSyncFeedback(`Web App ping failed: ${err?.message || 'Ensure access is set to Anyone'}`);
+                      setSyncFeedback(msg);
                     } finally {
                       setTestingWebApp(false);
-                      setTimeout(() => setSyncFeedback(null), 5000);
+                      setTimeout(() => setSyncFeedback(null), 6000);
                     }
                   }}
                   className="px-3 py-1.5 border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 rounded-lg font-semibold text-xs disabled:opacity-50 cursor-pointer"
