@@ -2990,15 +2990,74 @@ function doPost(e) {
       var paSheet = ss.getSheetByName(PA_SHEET_NAME);
       if (!paSheet) return jsonReply_(false, "Sheet not found: " + PA_SHEET_NAME);
 
-      var targetRow = findMatchingRow_(paSheet, payload.sheetRowIndex, payload.timestamp, payload.customerName, payload.itemName, payload.orderNo, payload.orderDate);
+      var targetRow = findMatchingRow_(
+        paSheet,
+        payload.sheetRowIndex,
+        payload.timestamp,
+        payload.customerName,
+        payload.itemName,
+        payload.orderNo,
+        payload.orderDate,
+        null,
+        null,
+        false
+      );
       if (targetRow <= 1) {
-        return jsonReply_(false, "Matching row not found in " + PA_SHEET_NAME);
+        return jsonReply_(false, "Matching row not found in " + PA_SHEET_NAME + " for " + (payload.customerName || "unknown"));
       }
 
-      // Col U (21) = Dispatch Qnt
-      paSheet.getRange(targetRow, 21).setValue(Number(payload.dispatchQty) || 0);
+      var newDispVal = Number(payload.dispatchQty) || 0;
+      var rawItemsCell = String(paSheet.getRange(targetRow, 5).getDisplayValue() || "");
+      var itemLines = rawItemsCell ? rawItemsCell.split(/\r?\n/) : [];
+
+      if (itemLines.length > 1) {
+        var normIt = function(v) { return String(v || "").replace(/^\d+\)\s*/, "").replace(/\s+/g, " ").trim().toLowerCase(); };
+        var wantIt = normIt(payload.itemName);
+        var colorLines = String(paSheet.getRange(targetRow, 6).getDisplayValue() || "").split(/\r?\n/);
+        var wantCol = String(payload.color || "").replace(/\s+/g, " ").trim().toLowerCase();
+
+        var matchIdx = -1;
+        if (
+          payload.lineIndex !== undefined &&
+          payload.lineIndex !== null &&
+          payload.lineIndex >= 0 &&
+          payload.lineIndex < itemLines.length
+        ) {
+          var idxItem = normIt(itemLines[payload.lineIndex]);
+          if (!wantIt || idxItem === wantIt || idxItem.indexOf(wantIt) !== -1 || wantIt.indexOf(idxItem) !== -1) {
+            matchIdx = payload.lineIndex;
+          }
+        }
+        if (matchIdx === -1 && wantIt) {
+          for (var li = 0; li < itemLines.length; li++) {
+            var cIt = normIt(itemLines[li]);
+            var cCol = String(colorLines[li] || "").replace(/\s+/g, " ").trim().toLowerCase();
+            if (cIt === wantIt || cIt.indexOf(wantIt) !== -1 || wantIt.indexOf(cIt) !== -1) {
+              if (!wantCol || !cCol || cCol === wantCol) {
+                matchIdx = li;
+                break;
+              }
+              if (matchIdx === -1) matchIdx = li;
+            }
+          }
+        }
+        if (matchIdx === -1) matchIdx = 0;
+
+        var rawDispCell = String(paSheet.getRange(targetRow, 21).getDisplayValue() || "");
+        var dispLines = rawDispCell ? rawDispCell.split(/\r?\n/) : [];
+        while (dispLines.length < itemLines.length) dispLines.push("0");
+        dispLines[matchIdx] = String(newDispVal);
+
+        paSheet.getRange(targetRow, 21).setValue(dispLines.join("\n"));
+      } else {
+        // Col U (21) = Dispatch Qnt (single-item row)
+        paSheet.getRange(targetRow, 21).setValue(newDispVal);
+      }
+
       SpreadsheetApp.flush();
-      return jsonReply_(true, "Dispatch Qty updated in Row #" + targetRow);
+      return jsonReplyExtra_(true, "Dispatch Qty (" + newDispVal + ") updated in Row #" + targetRow + " Col U", {
+        updatedRow: targetRow
+      });
     }
 
     if (action === "updateStatusAM") {

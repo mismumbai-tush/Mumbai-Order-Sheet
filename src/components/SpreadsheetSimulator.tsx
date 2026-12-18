@@ -324,6 +324,10 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   sheetWriteStatusRef.current = sheetWriteStatusByRowId;
   const recentLocalAssignedRef = useRef<Map<string, { orderNo: string; orderNoTimestamp?: string; assignedAt: number; confirmedInSheet: boolean }>>(new Map());
   const postWriteResyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [dispatchDrafts, setDispatchDrafts] = useState<Record<string, string>>({});
+  const [dispatchWriteStatusByItemKey, setDispatchWriteStatusByItemKey] = useState<Record<string, 'saving' | 'saved' | 'error'>>({});
+  const [dispatchWriteErrorByItemKey, setDispatchWriteErrorByItemKey] = useState<Record<string, string>>({});
+  const recentLocalDispatchRef = useRef<Map<string, { value: number; updatedAt: number; status: 'saving' | 'saved' | 'error' }>>(new Map());
 
   // Hydrate operational columns (W..AN, U Dispatch) from Product Automation sheet rows
   const hydrateFromAutomationRows = (rows: ProductOrderRow[], replaceFromSheet = false) => {
@@ -369,6 +373,22 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
       const itemKey = `${gk}___${(row.itemName || '').trim()}___${(row.color || '').trim()}___${(row.width || '').trim()}`;
       if (row.dispatchQty !== undefined && row.dispatchQty > 0) {
         nextDispatch[itemKey] = row.dispatchQty;
+      }
+    });
+
+    // Preserve active/recent local Col U Dispatch Qty edits so 60s background sync NEVER erases what the user just typed
+    const nowHydrateMs = Date.now();
+    recentLocalDispatchRef.current.forEach((entry, itemKey) => {
+      const sheetVal = nextDispatch[itemKey] ?? 0;
+      if (entry.status === 'saved' && Math.abs(sheetVal - entry.value) < 0.0001) {
+        recentLocalDispatchRef.current.delete(itemKey);
+        return;
+      }
+      const isFresh = nowHydrateMs - entry.updatedAt < 120000;
+      if (entry.status === 'saving' || (entry.status === 'saved' && isFresh) || entry.status === 'error') {
+        nextDispatch[itemKey] = entry.value;
+      } else {
+        recentLocalDispatchRef.current.delete(itemKey);
       }
     });
 
@@ -485,7 +505,25 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         });
 
         const pendingRecentRows = recentLocalPromotedRef.current.map(item => item.row);
-        const mergedPA = [...res.automationRows, ...pendingRecentRows];
+        const nowMergeDispMs = Date.now();
+        const mergedPA = [...res.automationRows, ...pendingRecentRows].map(r => {
+          const gk = buildOrderGroupKey(r);
+          const ik = buildItemDispatchKey(gk, r);
+          const recentDisp = recentLocalDispatchRef.current.get(ik);
+          if (
+            recentDisp &&
+            (recentDisp.status === 'saving' ||
+              recentDisp.status === 'error' ||
+              (recentDisp.status === 'saved' && nowMergeDispMs - recentDisp.updatedAt < 120000))
+          ) {
+            return {
+              ...r,
+              dispatchQty: recentDisp.value,
+              balanceQty: Number((r.qty - recentDisp.value).toFixed(4))
+            };
+          }
+          return r;
+        });
         liveSyncCompletedRef.current = true;
         setAutomationRows(mergedPA);
         saveAutomationOrdersToStorage(mergedPA);
@@ -1289,19 +1327,106 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
   // Debounce timers for pushing Col U Dispatch Qty to Google Sheet
   const dispatchPushTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
-  // Handle changing Dispatch Qty in Col U
-  const handleDispatchChange = (orderKey: string, item: { id?: string; itemName: string; color: string; width: string }, newQtyStr: string) => {
-    const val = newQtyStr === '' ? 0 : (Number(newQtyStr) || 0);
+  // Push Col U Dispatch Qty to Google Sheet with status feedback + retry protection
+  const commitDispatchToGoogleSheet = async (
+    orderKey: string,
+    item: { id?: string; itemName: string; color: string; width: string; qty?: number },
+    val: number,
+    lineIndex?: number
+  ) => {
     const itemKey = buildItemDispatchKey(orderKey, item);
+    if (!webAppUrl || !webAppUrl.trim().startsWith('https://script.google.com/')) {
+      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saved' });
+      setSyncFeedbackTone('warning');
+      setSyncFeedback(`⚠️ Dispatch Qty (${val}) saved in App only! Configure "2-Way Sheet Write" in Settings to sync Google Sheet Col U.`);
+      return;
+    }
 
-    setDispatchRecords(prev => ({
-      ...prev,
-      [itemKey]: val
-    }));
+    const targetRow =
+      automationRowsRef.current.find(r => r.orderId === item.id) ||
+      automationRowsRef.current.find(
+        r =>
+          buildOrderGroupKey(r) === orderKey &&
+          r.itemName.trim().toLowerCase() === item.itemName.trim().toLowerCase()
+      ) ||
+      automationRowsRef.current.find(r => buildOrderGroupKey(r) === orderKey);
+
+    if (!targetRow) return;
+
+    const isAutoRowId = String(targetRow.orderId || '').startsWith('ORD-AUTO-');
+    const paSheetRowIndex = isAutoRowId ? targetRow.sheetRowIndex : undefined;
+
+    recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saving' });
+    setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
+    setDispatchWriteErrorByItemKey(prev => {
+      const next = { ...prev };
+      delete next[itemKey];
+      return next;
+    });
+
+    setSyncFeedbackTone('success');
+    setSyncFeedback(`⏳ Saving Dispatch Qty "${val}" (${item.itemName}) to Google Sheet Col U...`);
+
+    const writeRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
+      action: 'updateDispatchQty',
+      sheetRowIndex: paSheetRowIndex,
+      timestamp: targetRow.timestamp,
+      orderDate: targetRow.orderDate,
+      customerName: targetRow.customerName,
+      itemName: item.itemName,
+      color: item.color,
+      qty: item.qty ?? targetRow.qty,
+      orderNo: targetRow.orderNo,
+      lineIndex,
+      dispatchQty: val
+    });
+
+    if (writeRes.ok) {
+      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saved' });
+      setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saved' }));
+      setSyncFeedbackTone('success');
+      setSyncFeedback(`✓ Dispatch Qty (${val}) for ${item.itemName} saved to Google Sheet Col U! (${writeRes.message})`);
+      schedulePostWriteResync();
+    } else {
+      recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'error' });
+      setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'error' }));
+      setDispatchWriteErrorByItemKey(prev => ({ ...prev, [itemKey]: writeRes.message }));
+      setSyncFeedbackTone('error');
+      setSyncFeedback(`⚠️ Google Sheet Col U update failed for ${item.itemName}: ${writeRes.message}`);
+    }
+  };
+
+  // Handle changing Dispatch Qty in Col U (smooth draft typing + instant local state + debounced Google Sheet push)
+  const handleDispatchChange = (
+    orderKey: string,
+    item: { id?: string; itemName: string; color: string; width: string; qty?: number },
+    newQtyStr: string,
+    lineIndex?: number
+  ) => {
+    const itemKey = buildItemDispatchKey(orderKey, item);
+    setDispatchDrafts(prev => ({ ...prev, [itemKey]: newQtyStr }));
+
+    const trimmed = newQtyStr.trim();
+    const parsedNum = trimmed === '' ? 0 : Number(trimmed);
+    const val = isNaN(parsedNum) ? 0 : parsedNum;
+
+    recentLocalDispatchRef.current.set(itemKey, { value: val, updatedAt: Date.now(), status: 'saving' });
+    setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
+
+    setDispatchRecords(prev => {
+      const next = { ...prev, [itemKey]: val };
+      try { localStorage.setItem(LOCAL_STORAGE_DISPATCH_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
 
     setAutomationRows(prev =>
       prev.map(r => {
-        if (r.orderId === item.id || (buildOrderGroupKey(r) === orderKey && r.itemName.trim() === item.itemName.trim())) {
+        if (
+          r.orderId === item.id ||
+          (buildOrderGroupKey(r) === orderKey &&
+            r.itemName.trim().toLowerCase() === item.itemName.trim().toLowerCase() &&
+            (r.color || '').trim().toLowerCase() === (item.color || '').trim().toLowerCase())
+        ) {
           return {
             ...r,
             dispatchQty: val,
@@ -1312,24 +1437,40 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
       })
     );
 
-    if (webAppUrl) {
-      const targetRow = automationRowsRef.current.find(r => r.orderId === item.id || buildOrderGroupKey(r) === orderKey);
-      if (targetRow) {
-        if (dispatchPushTimersRef.current[itemKey]) {
-          clearTimeout(dispatchPushTimersRef.current[itemKey]);
-        }
-        dispatchPushTimersRef.current[itemKey] = setTimeout(() => {
-          pushOrderUpdateToGoogleSheet(webAppUrl, {
-            action: 'updateDispatchQty',
-            sheetRowIndex: targetRow.sheetRowIndex,
-            timestamp: targetRow.timestamp,
-            customerName: targetRow.customerName,
-            itemName: item.itemName,
-            orderNo: targetRow.orderNo,
-            dispatchQty: val
-          });
-        }, 900);
-      }
+    if (dispatchPushTimersRef.current[itemKey]) {
+      clearTimeout(dispatchPushTimersRef.current[itemKey]);
+    }
+    dispatchPushTimersRef.current[itemKey] = setTimeout(() => {
+      delete dispatchPushTimersRef.current[itemKey];
+      commitDispatchToGoogleSheet(orderKey, item, val, lineIndex);
+    }, 900);
+  };
+
+  // Immediate commit on blur or Enter for Col U Dispatch Qty
+  const handleCommitDispatch = (
+    orderKey: string,
+    item: { id?: string; itemName: string; color: string; width: string; qty?: number },
+    rawStr: string,
+    lineIndex?: number
+  ) => {
+    const itemKey = buildItemDispatchKey(orderKey, item);
+    setDispatchDrafts(prev => {
+      if (!(itemKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemKey];
+      return next;
+    });
+
+    const trimmed = rawStr.trim();
+    const parsedNum = trimmed === '' ? 0 : Number(trimmed);
+    const val = isNaN(parsedNum) ? 0 : parsedNum;
+
+    if (dispatchPushTimersRef.current[itemKey]) {
+      clearTimeout(dispatchPushTimersRef.current[itemKey]);
+      delete dispatchPushTimersRef.current[itemKey];
+      commitDispatchToGoogleSheet(orderKey, item, val, lineIndex);
+    } else if (dispatchWriteStatusByItemKey[itemKey] === 'error') {
+      commitDispatchToGoogleSheet(orderKey, item, val, lineIndex);
     }
   };
 
@@ -1502,22 +1643,43 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
         : prev
     );
 
+    recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'saving' });
+    setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saving' }));
+
     setIsSavingLedger(true);
     const fbRes = await syncItemLedgerToFirebase(itemKey, order, item, recalculated);
 
     let sheetMsg = '';
     if (webAppUrl && webAppUrl.trim().startsWith('https://script.google.com/')) {
-      const targetRow = automationRowsRef.current.find(r => r.orderId === item.id || buildOrderGroupKey(r) === order.orderKey);
+      const targetRow =
+        automationRowsRef.current.find(r => r.orderId === item.id) ||
+        automationRowsRef.current.find(r => buildOrderGroupKey(r) === order.orderKey);
+      const isAutoRowId = String(targetRow?.orderId || '').startsWith('ORD-AUTO-');
+      const itemIdxInOrder = order.items.findIndex(it => it.id === item.id);
       const writeRes = await pushOrderUpdateToGoogleSheet(webAppUrl, {
         action: 'updateDispatchQty',
-        sheetRowIndex: targetRow?.sheetRowIndex || order.sheetRowIndex,
+        sheetRowIndex: isAutoRowId ? targetRow?.sheetRowIndex : undefined,
         timestamp: targetRow?.timestamp || order.timestamp,
+        orderDate: targetRow?.orderDate || order.orderDate,
         customerName: order.customerName,
         itemName: item.itemName,
+        color: item.color,
+        qty: item.qty,
         orderNo: order.orderNo,
+        lineIndex: itemIdxInOrder >= 0 ? itemIdxInOrder : undefined,
         dispatchQty: newTotalDispatched
       });
-      sheetMsg = writeRes.ok ? ' | Sheet Col U synced ✓' : ` | Sheet: ${writeRes.message}`;
+      if (writeRes.ok) {
+        recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'saved' });
+        setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'saved' }));
+        sheetMsg = ' | Sheet Col U synced ✓';
+        schedulePostWriteResync();
+      } else {
+        recentLocalDispatchRef.current.set(itemKey, { value: newTotalDispatched, updatedAt: Date.now(), status: 'error' });
+        setDispatchWriteStatusByItemKey(prev => ({ ...prev, [itemKey]: 'error' }));
+        setDispatchWriteErrorByItemKey(prev => ({ ...prev, [itemKey]: writeRes.message }));
+        sheetMsg = ` | Sheet: ${writeRes.message}`;
+      }
     }
 
     setIsSavingLedger(false);
@@ -4705,6 +4867,11 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
                   freezeColumns,
                   {
                     onDispatchChange: handleDispatchChange,
+                    onCommitDispatch: handleCommitDispatch,
+                    onRetryDispatch: commitDispatchToGoogleSheet,
+                    dispatchDrafts,
+                    dispatchWriteStatusByItemKey,
+                    dispatchWriteErrorByItemKey,
                     dispatchHistoryMap,
                     onOpenPartDispatchLedger: handleOpenPartDispatchLedger,
                     onItemStatusChange: handleItemStatusChange,
@@ -6501,7 +6668,12 @@ function renderSpreadsheetRows(
   visibleCols: Record<string, boolean>,
   freezeColumns: number,
   handlers: {
-    onDispatchChange: (orderKey: string, item: any, valStr: string) => void;
+    onDispatchChange: (orderKey: string, item: any, valStr: string, lineIndex?: number) => void;
+    onCommitDispatch: (orderKey: string, item: any, valStr: string, lineIndex?: number) => void;
+    onRetryDispatch: (orderKey: string, item: any, val: number, lineIndex?: number) => void;
+    dispatchDrafts: Record<string, string>;
+    dispatchWriteStatusByItemKey: Record<string, 'saving' | 'saved' | 'error'>;
+    dispatchWriteErrorByItemKey: Record<string, string>;
     dispatchHistoryMap: Record<string, DispatchHistoryEntry[]>;
     onOpenPartDispatchLedger: (order: GroupedOrder, item: OrderItem) => void;
     onItemStatusChange: (orderId: string, newStatus: 'Open' | 'In-Progress' | 'Closed' | 'Complete') => void;
@@ -6875,6 +7047,15 @@ function renderSpreadsheetRows(
             const itemKey = buildItemDispatchKey(currentOrderKey, item);
             const ledgerEntries = handlers.dispatchHistoryMap[itemKey] || [];
             const entryCount = ledgerEntries.length;
+            const draftStr = handlers.dispatchDrafts[itemKey];
+            const displayInputVal =
+              draftStr !== undefined
+                ? draftStr
+                : item.dispatchQty !== undefined && item.dispatchQty !== null
+                ? String(item.dispatchQty)
+                : '';
+            const writeStatus = handlers.dispatchWriteStatusByItemKey[itemKey];
+            const writeError = handlers.dispatchWriteErrorByItemKey[itemKey];
             return (
               <td
                 className={`px-1.5 py-0.5 border-r border-slate-300 bg-amber-50/40 whitespace-nowrap text-right ${useMerge && isLast ? 'border-b-2 border-b-slate-400' : ''}`}
@@ -6894,12 +7075,45 @@ function renderSpreadsheetRows(
                     <input
                       type="number"
                       step="any"
-                      value={item.dispatchQty !== undefined && item.dispatchQty !== null ? item.dispatchQty : ''}
+                      value={displayInputVal}
                       placeholder="0"
-                      style={{ width: `${Math.min(12, Math.max(6, String(item.dispatchQty ?? '').length + 3))}ch` }}
-                      onChange={(e) => handlers.onDispatchChange(order.orderKey, item, e.target.value)}
-                      className="px-1.5 py-0.5 text-right font-mono text-[11px] font-bold text-amber-950 bg-white border border-amber-300 rounded focus:ring-1 focus:ring-amber-500 focus:outline-none h-6 print:hidden"
+                      style={{ width: `${Math.min(12, Math.max(6, displayInputVal.length + 3))}ch` }}
+                      onChange={(e) => handlers.onDispatchChange(order.orderKey, item, e.target.value, itemIdx)}
+                      onBlur={(e) => handlers.onCommitDispatch(order.orderKey, item, e.target.value, itemIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className={`px-1.5 py-0.5 text-right font-mono text-[11px] font-bold text-amber-950 bg-white border rounded focus:ring-1 focus:ring-amber-500 focus:outline-none h-6 print:hidden ${
+                        writeStatus === 'error'
+                          ? 'border-rose-400 ring-1 ring-rose-300'
+                          : writeStatus === 'saved'
+                          ? 'border-emerald-400'
+                          : 'border-amber-300'
+                      }`}
                     />
+                  )}
+                  {writeStatus === 'saving' && (
+                    <span className="text-[10px] text-amber-700 font-bold shrink-0 print:hidden" title="Saving Col U to Google Sheet...">
+                      ⏳
+                    </span>
+                  )}
+                  {writeStatus === 'saved' && (
+                    <span className="text-[10px] text-emerald-700 font-bold shrink-0 print:hidden" title="Saved to Google Sheet Col U ✓">
+                      ✓
+                    </span>
+                  )}
+                  {writeStatus === 'error' && (
+                    <button
+                      type="button"
+                      onClick={() => handlers.onRetryDispatch(order.orderKey, item, Number(item.dispatchQty) || 0, itemIdx)}
+                      className="px-1 h-5 rounded bg-rose-100 hover:bg-rose-200 border border-rose-300 text-rose-800 text-[9px] font-bold shrink-0 cursor-pointer print:hidden"
+                      title={writeError ? `Sheet write failed: ${writeError}. Click to retry.` : 'Google Sheet write failed. Click to retry.'}
+                    >
+                      Retry
+                    </button>
                   )}
                   <button
                     type="button"

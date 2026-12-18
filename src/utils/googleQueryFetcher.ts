@@ -753,6 +753,8 @@ export interface SheetWritePayload {
   orderNo?: string;
   existingOrderNo?: string;
   dispatchQty?: number;
+  lineIndex?: number;
+  allDispatches?: number[];
   statusAM?: string;
   unit?: string;
   email?: string;
