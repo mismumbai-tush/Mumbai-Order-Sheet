@@ -1600,7 +1600,7 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     }
   };
 
-  // Handle changing Dispatch Qty in Col U (smooth draft typing + persistent pending lock + debounced Google Sheet push)
+  // Handle changing Dispatch Qty in Col U (clean manual numeric entry + persistent pending lock + debounced Google Sheet push)
   const handleDispatchChange = (
     orderKey: string,
     item: { id?: string; itemName: string; color: string; width: string; qty?: number },
@@ -1608,10 +1608,18 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
     lineIndex?: number
   ) => {
     const itemKey = buildItemDispatchKey(orderKey, item);
-    setDispatchDrafts(prev => ({ ...prev, [itemKey]: newQtyStr }));
+    // Strip commas/spaces, keep digits and at most one decimal point
+    const stripped = newQtyStr.replace(/,/g, '').replace(/[^0-9.]/g, '');
+    const dotIdx = stripped.indexOf('.');
+    const sanitizedStr =
+      dotIdx >= 0
+        ? stripped.slice(0, dotIdx + 1) + stripped.slice(dotIdx + 1).replace(/\./g, '')
+        : stripped;
 
-    const trimmed = newQtyStr.trim();
-    const parsedNum = trimmed === '' ? 0 : Number(trimmed);
+    setDispatchDrafts(prev => ({ ...prev, [itemKey]: sanitizedStr }));
+
+    const trimmed = sanitizedStr.trim();
+    const parsedNum = trimmed === '' || trimmed === '.' ? 0 : Number(trimmed);
     const val = isNaN(parsedNum) ? 0 : parsedNum;
 
     recentLocalDispatchRef.current.set(itemKey, {
@@ -6857,12 +6865,19 @@ export const SpreadsheetSimulator: React.FC<SpreadsheetSimulatorProps> = ({
                       </label>
                       <div className="flex items-center gap-1.5">
                         <input
-                          type="number"
-                          step="any"
-                          min="0"
+                          type="text"
+                          inputMode="decimal"
                           placeholder="e.g. 10000"
                           value={ledgerDispatchQty}
-                          onChange={(e) => setLedgerDispatchQty(e.target.value)}
+                          onChange={(e) => {
+                            const stripped = e.target.value.replace(/,/g, '').replace(/[^0-9.]/g, '');
+                            const dotIdx = stripped.indexOf('.');
+                            const clean =
+                              dotIdx >= 0
+                                ? stripped.slice(0, dotIdx + 1) + stripped.slice(dotIdx + 1).replace(/\./g, '')
+                                : stripped;
+                            setLedgerDispatchQty(clean);
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' && parsedNewDispatch > 0) {
                               e.preventDefault();
@@ -7350,7 +7365,7 @@ function renderSpreadsheetRows(
                     <button
                       type="button"
                       onClick={() => handlers.onOpenPartDispatchLedger(order, item)}
-                      style={{ width: `${Math.min(12, Math.max(6, String(item.dispatchQty ?? 0).length + 3))}ch` }}
+                      style={{ width: `${Math.max(8, String(item.dispatchQty ?? 0).length + 3)}ch` }}
                       className="px-1.5 py-0.5 text-right font-mono text-[11px] font-bold text-amber-950 bg-white border border-amber-400 rounded hover:bg-amber-50 h-6 cursor-pointer print:hidden"
                       title={`Total of ${entryCount} Part Dispatch entries — Click to view/add in Ledger`}
                     >
@@ -7358,11 +7373,12 @@ function renderSpreadsheetRows(
                     </button>
                   ) : (
                     <input
-                      type="number"
-                      step="any"
+                      type="text"
+                      inputMode="decimal"
                       value={displayInputVal}
                       placeholder="0"
-                      style={{ width: `${Math.min(12, Math.max(6, displayInputVal.length + 3))}ch` }}
+                      style={{ width: `${Math.max(8, displayInputVal.length + 3)}ch` }}
+                      onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) => handlers.onDispatchChange(order.orderKey, item, e.target.value, itemIdx)}
                       onBlur={(e) => handlers.onCommitDispatch(order.orderKey, item, e.target.value, itemIdx)}
                       onKeyDown={(e) => {
